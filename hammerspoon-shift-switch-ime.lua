@@ -334,3 +334,17 @@ hs.imeAppWatcher:start()
 
 -- ---------- 启动时识别中文输入源 ----------
 discoverZH(function(id) ZH = id end)
+
+
+-- ---------- eventtap 启动兜底 ----------
+-- 开机 / 登录初期 Hammerspoon 自启时，TCC 辅助功能授权有时还没就绪，
+-- 第一次 hs.eventtap:start() 会失败（"Unable to create eventtap"），
+-- 之后键监听就一直不存在，Shift 切换输入法没反应。
+-- 对同一个 tap 重复 start 是安全的（已启用时不会重复注册），
+-- 授权到位后就能自动恢复，不用手动重启 Hammerspoon。
+hs.imeStartRetries = {}
+for _, d in ipairs({2, 5, 10, 20}) do
+  table.insert(hs.imeStartRetries, hs.timer.doAfter(d, function()
+    hs.imeTap:start()
+  end))
+end
