@@ -1263,7 +1263,8 @@ switchToTHS() {
     ths_hwnd := WinExist("同花顺\(.*\).* ahk_exe hexin.exe")
     if (ths_hwnd) {
         WinActivate("ahk_id " ths_hwnd)
-        WinMove(-7, 1, 1968, 1446, "ahk_id " ths_hwnd)
+        ;有时下面这行执行的时候同花顺会挂，所以加个try
+        try WinMove(-7, 1, 1968, 1446, "ahk_id " ths_hwnd)
     } else {
         Run(THS_path)
     }
