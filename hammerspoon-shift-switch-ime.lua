@@ -59,6 +59,23 @@ end
 local ZH             -- 当前认定的中文输入源，识别完成后才有值
 local discovering = false
 
+-- 开机时先从系统已启用的输入源列表里直接确定中文输入源。
+-- 不能只靠 discoverZH 的异步轮转：开机初期 System Events 响应慢，
+-- 轮转可能卡住（discovering 永远为 true），ZH 就一直是 nil，
+-- 而 fire() 遇到 nil 会放弃切换 —— 表现就是按 Shift 完全没反应。
+local function detectZHFromPlist()
+  local out = hs.execute("defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null")
+  if not out then return nil end
+  for id in out:gmatch('"Input Mode" = "([^"]+)"') do
+    if isChinese(id) then return id end
+  end
+  for id in out:gmatch('"Bundle ID" = "([^"]+)"') do
+    if isChinese(id) then return id end
+  end
+  return nil
+end
+ZH = detectZHFromPlist()
+
 -- 发一次「选择上一个输入源」。必须走 System Events：
 -- hs.eventtap.keyStroke 用的是私有事件源，系统符号快捷键不认。
 local function pressSwitch()
@@ -225,7 +242,11 @@ end
 
 local function fire()
   hs.timer.doAfter(SWITCH_DELAY, function()
-    if not ZH then return end          -- 还在识别，这次先不管
+    if not ZH then
+      -- 中文输入源还没识别出来：退回系统快捷键轮转，不让 Shift 失效
+      pressSwitch()
+      return
+    end
 
     local cur    = hs.keycodes.currentSourceID()
     local target = (cur == ZH) and EN or ZH
@@ -235,6 +256,7 @@ local function fire()
       -- 识别完会自动切到新的中文输入法，用户不用管。
       print("[IME] 输入源已失效，正在重新识别…")
       ZH = nil
+      discovering = false
       discoverZH(function(id)
         ZH = id
         if id and hs.keycodes.currentSourceID() ~= id then
@@ -333,7 +355,20 @@ end)
 hs.imeAppWatcher:start()
 
 -- ---------- 启动时识别中文输入源 ----------
+hs.imeDiscoverRetries = {}
+local function retryDiscover(n)
+  if ZH then return end
+  if n <= 0 then return end
+  table.insert(hs.imeDiscoverRetries, hs.timer.doAfter(3, function()
+    if not ZH then
+      discovering = false   -- 清掉可能卡死的轮转标志，否则 discoverZH 会直接 return
+      discoverZH(function(id) ZH = id end)
+    end
+    retryDiscover(n - 1)
+  end))
+end
 discoverZH(function(id) ZH = id end)
+retryDiscover(6)
 
 
 -- ---------- eventtap 启动兜底 ----------
