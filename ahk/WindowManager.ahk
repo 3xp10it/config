@@ -315,6 +315,624 @@ SendArrowKey(key) {
 }
 
 ; ============================================================
+; 页面滚动键：gg → 滚到最上，G → 滚到最下
+;
+; 只在「非编辑态」生效：焦点在输入框/文本框里时完全不动作，
+; 所以正常打字（包括打出 gg / G / 拼音 gg）不受任何影响。
+;
+; 实现要点：
+;  1) 用 ~ 前缀，物理按键原样放行 —— 不拦键、不加延迟、不丢字符。
+;  2) gg 靠两次 g 的时间差判断（默认 400ms 内算一次连击）。
+;  3) 编辑态判断分两条路：
+;       - 原生控件看 ClassNN（Edit / RichEdit / Scintilla …）
+;       - Chromium / Electron（WorkBuddy、Chrome、VS Code…）整块页面只有一个
+;         Chrome_RenderWidgetHostHWND，内部是 HTML，ClassNN 永远是空，
+;         只能问 UIA：焦点元素 ControlType 是 Edit(50004) / ComboBox(50003)
+;         就算编辑态。（实测 WorkBuddy：输入框=50004，页面正文=50030）
+;  4) 滚动发的是鼠标滚轮，不是 Ctrl+Home/Ctrl+End：
+;     滚轮只滚动、没有副作用（Ctrl+End 在 Excel 里会跳到最后一个单元格），
+;     而且滚轮滚的是「鼠标底下那块可滚动区域」，不依赖焦点落在哪个滚动容器上。
+;
+;  ★ 绝对不要为了消掉 G 的 Shift 去注入 {LShift up}/{LShift down}。
+;    实测踩过坑：用户松手比注入 down 快，Shift 就永久卡在按下状态，
+;    之后点击会选中文字、打字变大写，整个编辑功能废掉。
+;    正确做法是 KeyWait 等物理 Shift 自己松开，全程不碰键盘状态。
+;
+; ------------------------------------------------------------
+; 【已知现象】资源管理器里"第一次按字母会叮一声" —— 与脚本无关，不用再查脚本
+;
+; 现象：
+;   Win+E 新开一个资源管理器窗口 → 点中某个文件/文件夹 → 第一次按 gg 或 G
+;   （按 r、x 等任何字母也一样）会"叮"响一声；响过之后接着按就不响了。
+;   如果先点一下文件列表的**空白处**再按字母，则完全不响。
+;   gg / G 的滚动功能本身是正常生效的。
+;
+; 原因（实测确认，不是 Listary、也不是本脚本）：
+;   这是 Explorer 自己的「快速定位」(type-ahead)。文件列表里存在"当前项"时
+;   按字母，Explorer 会从当前项往后找首字母匹配的文件；**找不到匹配项就播放
+;   系统的"默认提示音"(Default Beep)**。
+;   - 点空白处 → 没有"当前项" → 快速定位不启动 → 不响。
+;   - 只响第一次 → type-ahead 缓冲区约保留 1 秒，后续按键只是往缓冲区追加
+;     字符（gg、rrr…），不会重新发起一次搜索，所以不再响。
+;
+; 解决办法：把系统声音事件「默认提示音」设为"无"（本机已采用，已生效）：
+;      注册表 HKCU\AppEvents\Schemes\Apps\.Default\.Default 下
+;      .Current 和 .Default 两个项的 (default) 值清空即可（原值
+;      C:\Windows\media\Windows Background.wav，备份在
+;      %USERPROFILE%\.workbuddy-ai\default-beep-backup.txt）。
+;      等价的手工路径：控制面板 → 声音 → "声音"选项卡 → 程序事件里选
+;      「默认提示音」→ 声音选「(无)」→ 应用。
+;      副作用：所有调用 MessageBeep 的程序都会一起静音。若交易软件/监控
+;      工具依赖这个提示音报警，把 wav 路径写回去即可还原。
+;
+; ★ 注意：这一声不是"脚本发滚轮导致的系统报警音"。那个坑是另一回事（一次
+;   灌几百个滚轮事件会连续"嘟嘟嘟"），已经用 SkBatches 分批解决了。
+; ------------------------------------------------------------
+; ============================================================
+
+SkEnabled  := true     ; 总开关
+SkTimeoutMs := 400     ; gg 两次按键的最大间隔（毫秒）
+SkNotches  := 200      ; 滚到顶/底发多少个滚轮刻度（Chromium 1 刻度≈100px）
+SkBatches  := 10       ; 分几次发。1 = 一口气发完（快但会被系统"嘟嘟嘟"），
+                       ; 10 = 每次 20 刻度、间隔 12ms，接近人手速度，不响
+SkTip      := false    ; 调试用：触发时左下角弹提示
+SkDebug    := true     ; 调试用：把每次 gg/G 的判定过程写日志（排查偶发失败）
+; 是否去收 Listary 这类"输入即搜索"的弹窗。改 false 就完全不碰它
+; （代价：按 g/G 后它的搜索框会留在屏幕上，得自己按 Esc）。
+SkTouchListary := true
+SkLogFile  := A_Temp . "\sk_debug.log"
+try FileDelete(SkLogFile)
+
+SkLog(msg) {
+    global SkDebug, SkLogFile
+    if !SkDebug
+        return
+    try FileAppend(FormatTime(, "HH:mm:ss") . " " . msg . "`n", SkLogFile, "UTF-8")
+}
+
+SkDesc(hwnd) {
+    if !hwnd
+        return "0"
+    p := ""
+    c := ""
+    try p := WinGetProcessName("ahk_id " hwnd)
+    try c := WinGetClass("ahk_id " hwnd)
+    return p . "/" . c . "(" . hwnd . ")"
+}
+
+SkFocusCls(hwnd) {
+    cls := ""
+    if hwnd
+        try cls := ControlGetFocus("ahk_id " hwnd)
+    return cls
+}
+
+; 这些进程里完全不启用（交易软件 / 模拟器 / 远程桌面：误触代价太大）
+SkBlacklist := Map(
+    "hexin.exe", 1,        ; 同花顺
+    "tl50v2.exe", 1,       ; 天狼50
+    "xiadan.exe", 1,       ; 下单
+    "WavMain.exe", 1,      ; 指南针
+    "mstsc.exe", 1,        ; 远程桌面
+    "NemuPlayer.exe", 1
+)
+
+SkLastG := 0
+SkGWin  := 0           ; 按下第一个 g 时的前台窗口（防"输入即搜索"类工具抢焦点）
+SkLastGoodWin := 0     ; 上一次真正滚动成功的窗口（G 的最终兜底）
+
+; 这些工具会在第一个 g 之后弹窗并抢走焦点（俗称"输入即搜索"），
+; 第二个 g 就落进它们的搜索框里，gg 因此失效。
+; ★ 处理方式只能是「给它发 Esc 让它自己收起」——绝不能用 WinActivate 抢焦点，
+;   实测会让 Listary 的 WPF 弹窗抛 ObjectDisposedException 崩溃。
+;   也别用 PostMessage 直接投 WM_KEYDOWN：会绕过 WPF 输入队列、在建窗途中触发
+;   同一个崩溃（详见下面 SkDismissThief 的注释）。
+SkFocusThiefs := Map(
+    "Listary.exe", 1
+)
+
+; gg → 顶部
+~g:: {
+    global SkEnabled, SkLastG, SkTimeoutMs, SkGWin, SkLastGoodWin
+    if !SkEnabled
+        return
+    now := A_TickCount
+    if (SkLastG && (now - SkLastG) <= SkTimeoutMs) {
+        SkLastG := 0
+        prev := SkGWin
+        SkGWin := 0
+        SkLog("gg: 触发 prev=" . SkDesc(prev) . " fg=" . SkDesc(WinExist("A")))
+        if !SkDismissSettled()
+            SkLog("gg: Listary 收不起来，仍尝试滚动")
+        target := SkForegroundStable()
+        SkLog("gg: Esc后 fg=" . SkDesc(target))
+        if (SkIsThief(target) || SkIsDesktop(target))
+            target := SkRootAtCursor()
+        ok := SkEligibleFor(target)
+        SkLog("gg: target=" . SkDesc(target) . " eligible=" . ok . " cls=[" . SkFocusCls(target) . "]")
+        if (!ok && prev && WinExist("ahk_id " prev)) {
+            target := prev
+            ok := SkEligibleFor(target)
+            SkLog("gg: 退回prev target=" . SkDesc(target) . " eligible=" . ok)
+        }
+        if ok {
+            SkLastGoodWin := target
+            SkScroll("Up", target)
+            SkFinalCleanup()      ; 滚完再补收一次晚弹的 Listary（不占关键路径）
+        } else
+            SkLog("gg: 放弃(不可滚)")
+    } else {
+        SkLastG := now
+        SkGWin := WinExist("A")
+    }
+}
+
+; G（Shift+g）→ 底部
+~+g:: {
+    global SkEnabled, SkLastGoodWin
+    if !SkEnabled
+        return
+    ; 先等物理 Shift 松开（最多 0.5 秒）。等不到就直接放弃，
+    ; 宁可这次不滚，也绝不注入 Shift up/down 把键盘状态搞乱。
+    KeyWait("Shift", "T0.5")
+    if GetKeyState("Shift", "P")
+        return
+    ; Listary 的"输入即搜索"连 Shift+g 都当输入吃掉（实测：G 会被塞进它的
+    ; 搜索框做文件名过滤），此时前台是 Listary。
+    ; ★ 收它必须重试：它弹窗刚出现那几十毫秒里 Esc 会被丢掉，
+    ;   一次没关掉就变成"G 被 Listary 拦截"（屏幕留着搜索框）。
+    if !SkDismissSettled()
+        SkLog("G: Listary 收不起来，仍尝试滚动")
+    ; ★ 偶发失败的真凶：Esc 让 Listary 销毁弹窗的那一瞬间，系统里没有前台窗口，
+    ;   WinExist("A") 会返回 0（日志实测 21:29:05 G: Esc后 fg=0 → target=0 → 放弃）。
+    ;   所以这里等一下让前台稳定下来，并保留兜底链。
+    target := SkForegroundStable()
+    SkLog("G: Esc后 fg=" . SkDesc(target))
+    if (SkIsThief(target) || SkIsDesktop(target))
+        target := 0                  ; 抢焦点工具 / 桌面：一律当"没有前台窗口"
+    ok := target ? SkEligibleFor(target) : false
+    SkLog("G: target=" . SkDesc(target) . " eligible=" . ok . " cls=[" . SkFocusCls(target) . "]")
+
+    ; 兜底链（只在"根本没拿到前台窗口"时启用；真在输入框里打字时绝不兜底，
+    ; 否则会去滚别的窗口）
+    if (!ok && !target) {
+        cand := SkRootAtCursor()
+        if (cand && (SkIsThief(cand) || SkIsDesktop(cand)))
+            cand := 0
+        if (cand && SkEligibleFor(cand)) {
+            target := cand
+            ok := true
+            SkLog("G: 兜底光标 target=" . SkDesc(target))
+        } else if (SkLastGoodWin && WinExist("ahk_id " SkLastGoodWin) && SkEligibleFor(SkLastGoodWin)) {
+            target := SkLastGoodWin
+            ok := true
+            SkLog("G: 兜底lastGood target=" . SkDesc(target))
+        }
+    }
+
+    if ok {
+        SkLastGoodWin := target
+        SkScroll("Down", target)
+        SkFinalCleanup()          ; 滚完再补收一次晚弹的 Listary（不占关键路径）
+    } else
+        SkLog("G: 放弃(不可滚)")
+}
+
+; 等前台窗口稳定（Esc 关窗瞬间会短暂为 0），最多约 120ms
+SkForegroundStable() {
+    Loop 6 {
+        h := WinExist("A")
+        if h
+            return h
+        Sleep(20)
+    }
+    return 0
+}
+
+; 桌面 / 任务栏：等于"没有可滚的窗口"
+SkIsDesktop(hwnd) {
+    if !hwnd
+        return false
+    c := ""
+    try c := WinGetClass("ahk_id " hwnd)
+    return (c = "Progman" || c = "WorkerW" || c = "Shell_TrayWnd")
+}
+
+; 这个窗口是不是"输入即搜索"类工具（Listary 等）
+SkIsThief(hwnd) {
+    global SkFocusThiefs
+    if !hwnd
+        return false
+    proc := ""
+    try proc := WinGetProcessName("ahk_id " hwnd)
+    return SkFocusThiefs.Has(proc)
+}
+
+; 光标所在位置的顶层窗口（焦点被抢走时，用它确定用户其实在哪个窗口里）
+;  ★ 只用来"认窗口"，绝不 WinActivate —— 抢焦点会把 Listary 搞崩。
+SkRootAtCursor() {
+    MouseGetPos(, , &hUnder)
+    if !hUnder
+        return 0
+    root := DllCall("GetAncestor", "ptr", hUnder, "uint", 2, "ptr")   ; GA_ROOT
+    return root ? root : hUnder
+}
+
+; ============================================================
+; "输入即搜索"类工具（Listary）的弹窗处理
+;
+; 背景：Listary 的"输入即搜索"会在资源管理器里按任意字母时弹出搜索框并抢走
+; 焦点，我们按的 g 就变成它的搜索词。要滚页面就得先把它收起来。
+;
+; ★ 收它只有一种安全方式：Send "{Esc}"（等价于人手按 Esc）。
+;   三个已经被实测否掉的写法，别再试：
+;   1) WinActivate 抢焦点 —— Listary 的 WPF 弹窗在 HwndSource 释放过程中抛
+;      System.ObjectDisposedException 直接崩（已复现）。
+;   2) PostMessage 直接把 WM_KEYDOWN/WM_KEYUP 投给它的窗口 —— 绕过 WPF 的输入
+;      队列，Esc 可能在 Popup 还在 PopupSecurityHelper.BuildWindow() 建窗口时就
+;      送达，触发 Popup.OnIsOpenChanged → HwndSource.AddHook(已释放) → 同样崩。
+;      崩溃栈实测就是这条链（AddHook ← BuildWindow ← OnIsOpenChanged）。
+;      Send 走系统输入队列，WPF 线程建完窗口才处理，安全。
+;   3) 别连珠炮 —— 同一个弹窗连按多次 Esc 更容易踩到它的重入 bug，最多 2 轮。
+; ============================================================
+
+; 这些"输入即搜索"类工具是否在跑（没跑就完全跳过所有收弹窗逻辑，零延迟）
+SkThiefActive() {
+    global SkFocusThiefs
+    for name, _ in SkFocusThiefs
+        if ProcessExist(name)
+            return true
+    return false
+}
+
+; 收 "输入即搜索" 弹窗。返回是否已收干净。
+; ★ 日志 21:36:30 / 21:45:31 实测：Listary 对 g 键的反应比热键线程慢几十毫秒，
+;   我们检查时它还没弹出来（一个 Esc 都没发），检查完它才弹。
+;   —— 但**不能**为了抓它在这里盲等：那会让每次 gg/G 在浏览器、WorkBuddy 里
+;   也白白变慢（Listary 进程常驻）。所以这里只在"确实看到它是前台"时才 Esc；
+;   漏掉的晚弹窗口交给滚完之后的 SkFinalCleanup()。
+SkDismissSettled() {
+    if !SkThiefActive()          ; Listary 没在跑 → 立即返回，零延迟
+        return true
+    if SkDismissThief()
+        return true
+    Sleep(30)
+    return SkDismissThief()
+}
+
+; 滚完再看一眼：万一弹窗这会儿才冒出来，顺手收掉。
+; ★ 必须等一下再按 Esc：这个弹窗可能几毫秒前才建出来，立刻按会踩到 Listary
+;   的 WPF Popup 重入 bug。滚动已经做完了，这里等不占关键路径。
+SkFinalCleanup() {
+    global SkTouchListary
+    if !SkTouchListary
+        return
+    if !SkThiefActive()
+        return
+    h := WinExist("A")
+    if !(h && SkIsThief(h))
+        return
+    Sleep(150)
+    SkDismissThief()
+}
+
+SkDismissThief() {
+    global SkFocusThiefs, SkTouchListary
+    if !SkTouchListary
+        return true
+    Loop 2 {
+        round := A_Index
+        cur := WinExist("A")
+        if !cur
+            return true
+        proc := ""
+        try proc := WinGetProcessName("ahk_id " cur)
+        if !SkFocusThiefs.Has(proc)
+            return true
+        Send "{Esc}"
+        Loop 3 {
+            Sleep(30)
+            c2 := WinExist("A")
+            if !c2
+                return true
+            p2 := ""
+            try p2 := WinGetProcessName("ahk_id " c2)
+            if !SkFocusThiefs.Has(p2)
+                return true
+        }
+        SkLog("  dismiss: 第 " . round . " 轮 Esc 没关掉，重试")
+    }
+    return false
+}
+
+; 当前是不是「可以安全地滚动」的状态（非编辑态、非黑名单进程）
+SkEligible() {
+    return SkEligibleFor(WinExist("A"))
+}
+
+; 同上，但针对指定窗口（gg 要检查「第一个 g 时的那个窗口」，而不是被抢走焦点后的窗口）
+SkEligibleFor(hwnd) {
+    global SkBlacklist
+    if !hwnd || !WinExist("ahk_id " hwnd)
+        return false
+    try {
+        proc := WinGetProcessName("ahk_id " hwnd)
+        winCls := WinGetClass("ahk_id " hwnd)
+    } catch {
+        return false
+    }
+    if SkBlacklist.Has(proc)
+        return false
+
+    cls := ""
+    try cls := ControlGetFocus("ahk_id " hwnd)
+
+    ; 原生输入类控件：ClassNN 直接判掉。
+    ;  ★ 必须包含 ComboBox！实测踩坑：Win+R 的"打开"框不是 Edit 而是 ComboBox，
+    ;    漏掉它就会被判成非编辑态 → 发滚轮 → 滚轮在 ComboBox 上等于切换历史项，
+    ;    刚输入的字符被换成历史命令（表现为"输不进 gg"）。
+    if (cls ~= "i)^(Edit|RichEdit|Scintilla|ComboBox|TEdit|TAdvEdit|TRichEdit|TMemo|TComboBox|TAdvComboBox|TextBox|SysIPAddress32)")
+        return false
+
+    ; Chromium / Electron / 自绘界面（ClassNN 拿不到有用信息）：交给 UIA
+    if (cls = "" || cls = "0" || InStr(cls, "Chrome_RenderWidgetHostHWND") || winCls ~= "i)^Chrome_WidgetWin") {
+        ; ★ 只有「目标窗口就是前台窗口」时，UIA 的全局焦点元素才是这个窗口的焦点。
+        ;   焦点被 Listary 抢走时，全局焦点是 Listary 的搜索框，拿它来判断会把
+        ;   资源管理器误判成"在输入框里"→ 偶尔不滚（已实测复现）。
+        if (hwnd != WinExist("A"))
+            return true
+        return !SkUIAIsEdit()
+    }
+
+    return true
+}
+
+; 滚动：优先用 UIA 的 ScrollPattern 直接设百分比（0% / 100%）。
+;   - 一步到位、精确、零滚轮事件，不会被程序的"单次滚轮幅度上限"钳制，
+;     也不可能触发系统提示音。（实测：资源管理器 SetScrollPercent 返回 0，精确生效）
+;   - Chromium / Electron 不实现可写 ScrollPattern（返回 E_INVALIDOPERATION），
+;     这时退化成发滚轮。
+SkScroll(dir, target := 0) {
+    global SkNotches, SkBatches, SkTip
+    if SkSetScrollPercent(dir, target) {
+        SkLog("  滚动: UIA SetScrollPercent(" . dir . ") 成功")
+        if SkTip {
+            ToolTip("scroll " dir " (uia)")
+            SetTimer(() => ToolTip(), -600)
+        }
+        return
+    }
+    ; ---- 退路：把滚轮消息投给目标窗口 ----
+    ;  ★ 踩过的坑：
+    ;    1) 绝不能注入 Shift up/down 去消修饰键 —— 用户松手比注入快，Shift 会永久
+    ;       卡住，之后点击选字、打字变大写。
+    ;    2) 不能把 200 个刻度一口气发出去 —— 系统会连续"嘟嘟嘟"报错音（实测确认：
+    ;       手动滚轮不响，只有瞬间灌 200 个事件才响）。所以拆成 SkBatches 批，
+    ;       每批间隔 12ms，接近人手滚动速度。
+    ;    3) 不用 mouse_event：它是"发给光标底下那个窗口"的，光标不在目标窗口上
+    ;       就会滚错窗口（实测光标停在同一时刻的同花顺图表上）。曾经靠
+    ;       SetCursorPos 挪过去再挪回来，但用户能明显看到鼠标跳一下 —— 已删除。
+    ;       改成 WM_MOUSEWHEEL 直接投给目标窗口正文区那个点：消息自带坐标，
+    ;       一次都不动鼠标。
+    if !(target && WinExist("ahk_id " target) && SkWindowCenter(target, &cx, &cy)) {
+        SkLog("  滚动: 拿不到目标窗口的投递坐标，放弃")
+        return
+    }
+    n := (SkBatches < 1) ? 1 : SkBatches
+    per := Round(SkNotches / n)
+    if (per < 1)
+        per := 1
+    delta := (dir = "Up") ? (120 * per) : (-120 * per)
+    Loop n {
+        SkWheelDirect(cx, cy, delta)
+        if (A_Index < n)
+            Sleep(12)
+    }
+    SkLog("  滚动: 滚轮投给目标窗口(" . cx . "," . cy . ")，未移动光标")
+    if SkTip {
+        ToolTip("scroll " dir " (wheel-post)")
+        SetTimer(() => ToolTip(), -600)
+    }
+}
+
+; 把滚轮消息直接投给屏幕坐标 (cx,cy) 处的窗口，不需要移动鼠标。
+; WM_MOUSEWHEEL: wParam 高 16 位是带符号的滚动量，lParam 是**屏幕**坐标。
+SkWheelDirect(cx, cy, delta) {
+    pt := Buffer(8, 0)
+    NumPut("int", cx, pt, 0)
+    NumPut("int", cy, pt, 4)
+    hChild := DllCall("WindowFromPoint", "int64", NumGet(pt, 0, "int64"), "ptr")
+    if !hChild
+        return false
+    wParam := (delta << 16) & 0xFFFFFFFF
+    lParam := (((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+    try PostMessage(0x020A, wParam, lParam, , "ahk_id " hChild)
+    return true
+}
+
+; 窗口客户区里的一个探测点（屏幕坐标）。成功返回 true 并填 cx/cy。
+; 默认取偏右的中部（0.62, 0.5）而不是正中：资源管理器左边是导航树、
+; 右边才是文件列表，正中有时会落在分栏线上；滚轮/探测点落在导航树上
+; 就会出现"滚了但页面没动"。其他程序（浏览器、Electron）落在正文里。
+SkWindowCenter(hwnd, &cx, &cy, rx := 0.62, ry := 0.5) {
+    cx := 0, cy := 0
+    try {
+        WinGetClientPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+    } catch {
+        return false
+    }
+    if (ww < 20 || wh < 20)
+        return false
+    cx := wx + Round(ww * rx)
+    cy := wy + Round(wh * ry)
+    return true
+}
+
+; 鼠标底下那个元素如果支持可写 ScrollPattern，就直接设 0% / 100%。
+;  ★ 关键：ElementFromPoint 拿到的是「光标正下方最深的那个元素」，
+;    在资源管理器里光标常常停在某个文件图标上，而文件项本身没有 ScrollPattern。
+;    所以必须沿父级往上走，找到第一个「可垂直滚动」的容器再设百分比。
+;  ★ 第二个关键（实测踩坑）：光标还可能停在列标题、状态栏、甚至 Listary 的
+;    搜索框上，从那儿往上爬根本没有可滚容器 —— 这时改从「目标窗口客户区中心」
+;    再探一次，成功率立刻回来。全程不移动鼠标。
+SkSetScrollPercent(dir, target := 0) {
+    pUIA := SkUIACreate()
+    if !pUIA
+        return false
+    pct := (dir = "Up") ? 0.0 : 100.0
+    MouseGetPos(&mx, &my)
+    if SkSetPctFromPoint(pUIA, mx, my, pct, "光标")
+        return true
+    if (target && SkWindowCenter(target, &cx, &cy)) {
+        SkLog("  uia: 光标处不行，改探窗口中心(" . cx . "," . cy . ")")
+        if SkSetPctFromPoint(pUIA, cx, cy, pct, "窗口中心")
+            return true
+    }
+    return false
+}
+
+; 从某个屏幕坐标点取元素，沿父级上爬，找到第一个可垂直滚动的容器并设百分比
+SkSetPctFromPoint(pUIA, x, y, pct, tag) {
+    try {
+        pCur := SkElementFromPoint(pUIA, x, y)
+        if !pCur {
+            SkLog("  uia[" . tag . "]: ElementFromPoint(" . x . "," . y . ") 返回空")
+            return false
+        }
+        iid := Buffer(16, 0)
+        DllCall("ole32\CLSIDFromString", "wstr", "{88F4D42A-E881-459D-A77C-73BBBB7E02DC}", "ptr", iid)
+        pWalker := 0
+        DllCall(SkVtbl(pUIA, 14), "ptr", pUIA, "ptr*", &pWalker, "int")
+        result := false
+        level := 0
+        while (pCur && level < 12) {
+            pPat := 0
+            hr := DllCall(SkVtbl(pCur, 14), "ptr", pCur, "int", 10004, "ptr", iid, "ptr*", &pPat, "int")
+            if (hr = 0 && pPat) {
+                b := Buffer(8, 0)
+                scrollable := false
+                if (DllCall(SkVtbl(pPat, 10), "ptr", pPat, "ptr", b, "int") = 0)   ; get_CurrentVerticallyScrollable
+                    scrollable := (NumGet(b, 0, "int") != 0)
+                if scrollable {
+                    ; ★ ret=0 只代表"调用成功"，不代表"画面真滚了"。
+                    ;   实测 21:36:30：setPct(100.0) ret=0，但页面纹丝不动 ——
+                    ;   因为命中的是一个"自称可滚、也返回 S_OK"的容器，实际不是
+                    ;   用户看的那块列表。所以必须读回真实百分比来验证。
+                    before := SkUIAVertPct(pPat)
+                    hr2 := DllCall(SkVtbl(pPat, 4), "ptr", pPat, "double", -1.0, "double", pct, "int")
+                    Sleep(15)
+                    after := SkUIAVertPct(pPat)
+                    verified := (hr2 = 0 && after >= 0 && Abs(after - pct) <= 2)
+                    result := verified
+                    SkLog("  uia[" . tag . "]: level=" . level . " ct=" . SkUIAIntProp(pCur, 30003)
+                        . " 可滚 setPct(" . pct . ") ret=" . hr2
+                        . " before=" . Round(before, 1) . " after=" . Round(after, 1) . " 生效=" . verified)
+                } else {
+                    SkLog("  uia[" . tag . "]: level=" . level . " 不可滚")
+                }
+                DllCall(SkVtbl(pPat, 2), "ptr", pPat, "int")
+                if result
+                    break
+            } else if (level <= 2) {
+                ; 拿不到 ScrollPattern（元素不支持）：记一下前几层，方便排查
+                SkLog("  uia[" . tag . "]: level=" . level . " 无ScrollPattern hr=" . hr . " ct=" . SkUIAIntProp(pCur, 30003))
+            }
+            if !pWalker
+                break
+            pParent := 0
+            hr3 := DllCall(SkVtbl(pWalker, 3), "ptr", pWalker, "ptr", pCur, "ptr*", &pParent, "int")
+            DllCall(SkVtbl(pCur, 2), "ptr", pCur, "int")
+            pCur := (hr3 = 0) ? pParent : 0
+            level += 1
+        }
+        if pCur
+            DllCall(SkVtbl(pCur, 2), "ptr", pCur, "int")
+        if pWalker
+            DllCall(SkVtbl(pWalker, 2), "ptr", pWalker, "int")
+        return result
+    } catch {
+        return false
+    }
+}
+
+; IUIAutomation::ElementFromPoint —— POINT 按值传，8 字节打进一个寄存器
+SkElementFromPoint(pUIA, x, y) {
+    pt := Buffer(8, 0)
+    NumPut("int", x, pt, 0)
+    NumPut("int", y, pt, 4)
+    p := 0
+    hr := DllCall(SkVtbl(pUIA, 7), "ptr", pUIA, "int64", NumGet(pt, 0, "int64"), "ptr*", &p, "int")
+    if (hr != 0)
+        return 0
+    return p
+}
+
+; ============================================================
+; UIA（UI Automation）极简封装
+; 只用来问一句：当前焦点元素是不是文本输入框。
+; IUIAutomation 不支持 IDispatch，只能按 vtable 序号裸调。
+; ============================================================
+
+SkVtbl(pObj, index) {
+    return NumGet(NumGet(pObj, 0, "ptr"), index * A_PtrSize, "ptr")
+}
+
+SkUIACreate() {
+    static pUIA := 0, failed := false
+    if pUIA
+        return pUIA
+    if failed
+        return 0
+    clsid := Buffer(16, 0), iid := Buffer(16, 0)
+    DllCall("ole32\CLSIDFromString", "wstr", "{FF48DBA4-60EF-4201-AA87-54103EEF594E}", "ptr", clsid)
+    DllCall("ole32\CLSIDFromString", "wstr", "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}", "ptr", iid)
+    p := 0
+    hr := DllCall("ole32\CoCreateInstance", "ptr", clsid, "ptr", 0, "uint", 1, "ptr", iid, "ptr*", &p)
+    if (hr != 0 || !p) {
+        failed := true
+        return 0
+    }
+    pUIA := p
+    return pUIA
+}
+
+; GetCurrentPropertyValue 取整数属性；失败返回 -1
+SkUIAIntProp(pElem, propId) {
+    v := Buffer(24, 0)
+    if (DllCall(SkVtbl(pElem, 10), "ptr", pElem, "int", propId, "ptr", v, "int") != 0)
+        return -1
+    if (NumGet(v, 0, "ushort") != 3)      ; VT_I4
+        return -1
+    return NumGet(v, 8, "int")
+}
+
+; IUIAutomationScrollPattern::get_CurrentVerticalScrollPercent（vtable 6）
+; 读不到 / NoScroll 返回 -1
+SkUIAVertPct(pPat) {
+    d := 0.0
+    if (DllCall(SkVtbl(pPat, 6), "ptr", pPat, "double*", &d, "int") != 0)
+        return -1
+    return d
+}
+
+; 焦点元素是 Edit(50004) 或 ComboBox(50003) → 编辑态
+SkUIAIsEdit() {
+    try {
+        pUIA := SkUIACreate()
+        if !pUIA
+            return false
+        pElem := 0
+        if (DllCall(SkVtbl(pUIA, 8), "ptr", pUIA, "ptr*", &pElem, "int") != 0 || !pElem)
+            return false
+        ct := SkUIAIntProp(pElem, 30003)          ; UIA_ControlTypePropertyId
+        DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")   ; Release
+        return (ct = 50004 || ct = 50003)
+    } catch {
+        return false
+    }
+}
+
+; ============================================================
 ; 窗口历史切换热键（基于基准历史，区分超时）
 ; ============================================================
 
