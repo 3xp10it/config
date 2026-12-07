@@ -49,6 +49,16 @@ right_ok_x := 2653
 log_Enabled := true
 log_FilePath := "d:\WinHistory.log"
 log_MaxSize := 10 * 1024 * 1024
+log_CtrlDiagPath := "C:\Users\Administrator\ctrl_tap_diag.log"   ; Ctrl 轻敲诊断（TEMP DIAG）
+
+; ★ 每次启动/重载（含开机自启）都清空上一次的日志，保证看到的是本次运行的记录。
+;   三个日志文件都在这里统一处理，改路径只改上面的变量，不要在别处硬编码。
+;   想保留某一份的历史，就把对应的 FileDelete 注释掉 —— write() 里本来会写一行
+;   "=== WindowManager 启动/重载 ===" 作分隔，多次运行的记录也能区分开。
+;   （sk_debug.log 的清空在它自己的定义处，见 SkLogFile。）
+try FileDelete(log_FilePath)
+try FileDelete(log_FilePath . ".old")     ; 轮转出来的备份也一起清掉
+try FileDelete(log_CtrlDiagPath)
 
 
 
@@ -1191,7 +1201,7 @@ $~*LCtrl::{
 }
 
 $~*LCtrl Up::{
-    global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated
+    global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated, log_CtrlDiagPath
     g_ctrlHeld := false
     ; CapsLock 松开时注入的那次 Ctrl up 会异步触发到这里，靠时间戳忽略掉
     if (A_TickCount - g_injCtrlUpTick < 250)
@@ -1205,7 +1215,7 @@ $~*LCtrl Up::{
         . " mouseUsed=" g_mouseUsed
         . " willEsc=" (!g_ctrlRepeated && !g_mouseUsed && A_PriorKey = "LControl")
         . "`n",
-        "C:\Users\Administrator\ctrl_tap_diag.log")
+        log_CtrlDiagPath)
     ; ===== END TEMP DIAG =====
     ; 只有「没用过、也没点过鼠标、A_PriorKey 仍是修饰键」的纯轻敲才补发 Esc。
     ; 按过其他键或触发过 Ctrl+J/K 时 repeated 已为 true，不会误发。
