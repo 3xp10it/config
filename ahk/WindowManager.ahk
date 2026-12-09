@@ -39,6 +39,17 @@ WeChatRelaunchToRestore := true                  ; 主窗口被彻底销毁时�
 ; 遮罩窗口对象（将由数组管理）
 overlays := []
 
+; ---------- 异步派发相关 ----------
+g_asyncBusy := Map()      ; 任务名 → 启动时刻(A_TickCount)，用于同一任务不重入
+
+; ---------- f 键补救（f 先到、Win 后到）----------
+; 一个裸 f 按下后，多少毫秒内 Win 跟着按下，就当成一次 #f（默认 60ms）。
+; 设 0 关闭补救。窗口越大越容易误判（打完字随手按 Win 也会触发），
+; 越小越可能漏掉。这个补救不拦键、不补发，输入法完全无感。
+g_winFWindowMs := 60
+g_winFPending := false    ; 「裸 f 刚按下、正等 Win」的待命状态（#HotIf 用它决定要不要吞 Win）
+g_bareFTick := 0          ; 那个裸 f 的按下时刻，用来量 f→Win 间隔并写日志
+
 WindowPositionDict := Map()
 ok_x := 776
 ok_y := 7
@@ -57,7 +68,6 @@ log_CtrlDiagPath := "C:\Users\Administrator\ctrl_tap_diag.log"   ; Ctrl 轻敲�
 ;   "=== WindowManager 启动/重载 ===" 作分隔，多次运行的记录也能区分开。
 ;   （sk_debug.log 的清空在它自己的定义处，见 SkLogFile。）
 try FileDelete(log_FilePath)
-try FileDelete(log_FilePath . ".old")     ; 轮转出来的备份也一起清掉
 try FileDelete(log_CtrlDiagPath)
 
 
@@ -206,6 +216,79 @@ OnExit(ExitFunc)
 Persistent()
 
 ; ============================================================
+; 异步派发 + 本机 HTTP（为什么需要这两个）
+;
+; 问题：AHK 的底层键盘钩子回调是派发到 AHK 主线程的。热键线程里只要有一句
+;       「不泵消息的阻塞调用」（最典型是 COM 的 WaitForResponse，等待期间
+;       完全不处理消息），主线程就整段没法服务钩子。钩子超时后系统会绕过
+;       钩子直接放行按键 → 其它钩子热键（~g / *CapsLock / $~*LCtrl）排队、
+;       漏键、丢字符。原来 #1/#2 里那句 WaitForResponse 最长要等 30 秒。
+;
+; 1) HttpGetPump：用 Sleep 轮询代替 WaitForResponse。Sleep 会泵消息，钩子
+;    照常服务；本地服务 3 秒足够，超时就放弃（30 秒对 127.0.0.1 毫无意义）。
+; 2) RunAsync：热键只把函数丢进一个 -1 的一次性定时器线程就立刻返回。同一个
+;    key 上一次没跑完就直接忽略 —— 等价于原来的 #MaxThreadsPerHotkey 1，
+;    防止连按导致两个切换流程互相打架；加 10 秒兜底，卡死也不会永久锁死。
+; ============================================================
+HttpGetPump(url, timeoutMs := 3000) {
+    try {
+        whr := ComObject("WinHttp.WinHttpRequest.5.1")
+        whr.SetTimeouts(timeoutMs, timeoutMs, timeoutMs, timeoutMs)
+        whr.Open("GET", url, true)
+        whr.Send()
+
+        ; ★ 必须真的等到响应回来才能返回。
+        ;   服务端 set_stock_code_to_ths 是先把 .10/.11 敲进同花顺键盘精灵、
+        ;   敲完才回响应。这里一旦提前返回，后面的 CreateOverlays() 会立刻
+        ;   建窗口抢焦点，服务端正在敲的代码就打不进去了 —— 表现就是
+        ;   #1/#2 不跳页面（2026-12-09 实测踩过）。
+        ;
+        ; ★ 就绪状态只能读 .ReadyState（0=未初始化 1=Loading 2=Loaded
+        ;   3=Interactive 4=Complete）。不要用 .Status：.Status 是 HTTP
+        ;   状态码(200)，响应没到时读它会抛异常，异常一抛就等于没等。
+        deadline := A_TickCount + timeoutMs
+        while (A_TickCount < deadline) {
+            try {
+                if (whr.ReadyState >= 2)
+                    return true
+            } catch {
+                break
+            }
+            Sleep(20)
+        }
+        ; 兜底：读不到 ReadyState 或轮询超时，退回带超时的同步等待（最多 3 秒），
+        ; 行为跟原来的 WaitForResponse() 一致，只是把 30 秒封顶成 3 秒。
+        try {
+            whr.WaitForResponse(3)
+        } catch Error as e {
+        }
+        return true
+    } catch Error as e {
+        return false
+    }
+}
+
+RunAsync(fn, key := "") {
+    global g_asyncBusy
+    if (key != "") {
+        if g_asyncBusy.Has(key) && (A_TickCount - g_asyncBusy[key] < 10000)
+            return
+        g_asyncBusy[key] := A_TickCount
+    }
+    SetTimer(() => RunAsyncWorker(fn, key), -1)
+}
+
+RunAsyncWorker(fn, key) {
+    global g_asyncBusy
+    try {
+        fn.Call()
+    } finally {
+        if (key != "")
+            g_asyncBusy.Delete(key)
+    }
+}
+
+; ============================================================
 ; 窗口管理热键定义
 ; ============================================================
 
@@ -225,7 +308,7 @@ Persistent()
 #^e::open_tbjl_bat
 #w::switchToWechat
 #^b::switchToryij
-#f::switchToTHS
+#f::RunAsync(switchToTHS, "ths")                ; 异步派发：热键线程立刻返回，不长时间占住钩子
 #^r::openRiLi
 #^f::tide
 #a::switchToZNZ
@@ -239,9 +322,70 @@ Persistent()
 #^w::ths_fenxi
 #Space::show_ths_yujin
 #3::open_moniqi
-#1::switch_ths_to_paiban
-#2::switch_ths_to_fupan
+#1::RunAsync(switch_ths_to_paiban, "paiban")
+#2::RunAsync(switch_ths_to_fupan, "fupan")
 #^s::ths_xiadie_yujin_confirm
+
+; ============================================================
+; ★ f 键补救：手快时「f 先到、Win 后到」也要触发 #f
+;
+; 不碰 f，也不抢时序，直接用 #HotIf 把 Win 的按下事件吞掉。
+;   · ~*f     裸 f 按下 → 置 g_winFPending := true，g_winFWindowMs 后自动失效。
+;             ~ 前缀原样放行：零延迟、不拦键、输入法无感。
+;   · $*LWin  只在 g_winFPending 为真时生效（#HotIf 条件为假时这个热键根本
+;             不参与，Win 键原样走系统，Win+E / Win+L / Win+Tab 全不受影响）。
+;             生效时把 Win 的按下整个吞掉、什么都不发 → 系统压根不知道 Win 按过，
+;             自然没有开始菜单、没有灰屏；同时补一次 switchToTHS。
+;
+; 那个漏出去的 f：先用 UIA 确认焦点在输入框（SkUIAIsEdit），是才发 Backspace 擦掉；
+;   判不出来就不擦（Backspace 在资源管理器/浏览器里是「后退」，宁可留 f 也不能跳页）。
+;   每次补救都会往 d:\WinHistory.log 写一行「f→Win 间隔 xx ms」，方便调窗口。
+; 误判窗口：g_winFWindowMs（默认 60ms）。打完字 60ms 内又按 Win 会被吞掉，
+;           嫌窗口太大就调小，设 0 关闭整个补救。
+; ============================================================
+~*f:: {
+    global g_winFPending, g_winFWindowMs, g_bareFTick
+    if (g_winFWindowMs <= 0)
+        return
+    if GetKeyState("LWin", "P") || GetKeyState("RWin", "P")   ; Win 已经按着 = 正常顺序，不用补救
+        return
+    if GetKeyState("Shift", "P") || GetKeyState("Ctrl", "P") || GetKeyState("Alt", "P")
+        return
+    g_bareFTick := A_TickCount
+    g_winFPending := true
+    SetTimer(DisarmWinF, -g_winFWindowMs)
+}
+
+DisarmWinF() {
+    global g_winFPending
+    g_winFPending := false
+}
+
+; 只有「裸 f 刚按下」这一小段窗口里，LWin 才被这个热键接管（吞掉）
+#HotIf g_winFPending
+$*LWin:: {
+    global g_winFPending, g_bareFTick, g_winFWindowMs
+    g_winFPending := false
+    ; 故意不对 Win 发任何东西：系统看不到 Win 按下 → 不弹开始菜单、不灰屏
+
+    ; 量一下 f→Win 的间隔，方便回头调 g_winFWindowMs（日志会被每次重载清空）
+    interval := A_TickCount - g_bareFTick
+    write("WinF补救: f→Win 间隔 " . interval . "ms（窗口 " . g_winFWindowMs . "ms）")
+
+    ; 那一下 f 已经落进前台窗口了，能确认焦点在输入框里就擦掉。
+    ; ★ 必须先用 UIA 确认是编辑态：不是输入框的时候 Backspace 在资源管理器/
+    ;   浏览器里是「后退」，乱发会跳页。判不了就不擦（宁可留个 f，也别跳页）。
+    ; ★ Send 必须带 {Blind}：此刻 Win 物理上按着（只是被我们吞了，系统不知道），
+    ;   非 blind 的 Send 会先补一个 LWin up、发完再补 LWin down，
+    ;   那个 LWin down 会让系统认为 Win 被按过 → 松手就弹开始菜单。
+    if SkUIAIsEdit() {
+        KeyWait("f", "U T0.2")        ; 等物理 f 松开，避免 f-up 落在 Backspace 之后
+        Send("{Blind}{Backspace}")
+    }
+
+    RunAsync(switchToTHS, "ths")
+}
+#HotIf
 
 
 #Esc:: {
@@ -1375,12 +1519,6 @@ write(message) {
         ; 忽略错误，保持 fileSize = 0
     }
 
-    ; 如果文件过大，进行轮转
-    if (fileSize > log_MaxSize) {
-        try FileDelete(log_FilePath . ".old")   ; 删除旧备份（如果存在）
-        FileMove(log_FilePath, log_FilePath . ".old", 1)  ; 重命名当前文件
-    }
-
     ; 写入新日志
     timestamp := FormatTime(, "yyyy-MM-dd HH:mm:ss.fff")
     fullMessage := "[" timestamp "] " message "`n"
@@ -2012,14 +2150,7 @@ switchTorealnews() {
             }
         }
     } else {
-        whr := ComObject("WinHttp.WinHttpRequest.5.1")
-        whr.SetTimeouts(30000, 60000, 30000, 30000)
-        whr.Open("GET", "http://192.168.1.7:3333/show_realtime_news_window", true)
-        whr.Send()
-        try {
-            whr.WaitForResponse()
-        } catch Error as e {
-        }
+        HttpGetPump("http://192.168.1.7:3333/show_realtime_news_window")
     }
 }
 
@@ -2324,26 +2455,12 @@ open_moniqi(retryCount := 0) {
 }
 
 switch_ths_to_paiban() {
-    whr := ComObject("WinHttp.WinHttpRequest.5.1")
-    whr.SetTimeouts(30000, 60000, 30000, 30000)
-    whr.Open("GET", "http://192.168.1.7:7777/set_stock_code_to_ths?stock_code=.10&callback=lala", true)
-    whr.Send()
-    try {
-        whr.WaitForResponse()
-    } catch Error as e {
-    }
+    HttpGetPump("http://192.168.1.7:7777/set_stock_code_to_ths?stock_code=.10&callback=lala")
     CreateOverlays()
 }
 
 switch_ths_to_fupan() {
-    whr := ComObject("WinHttp.WinHttpRequest.5.1")
-    whr.SetTimeouts(30000, 60000, 30000, 30000)
-    whr.Open("GET", "http://192.168.1.7:7777/set_stock_code_to_ths?stock_code=.11&callback=lala", true)
-    whr.Send()
-    try {
-        whr.WaitForResponse()
-    } catch Error as e {
-    }
+    HttpGetPump("http://192.168.1.7:7777/set_stock_code_to_ths?stock_code=.11&callback=lala")
     DestroyOverlays()
     if WinExist("股票池") {
         Style := WinGetStyle("股票池")
