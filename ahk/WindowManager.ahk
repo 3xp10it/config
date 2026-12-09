@@ -2312,17 +2312,37 @@ minimize_current_window() {
     try WinMinimize("A")
 }
 
+
+
 set_current_window_to_top() {
     global WindowPositionDict, ok_x, ok_y, ok_w, ok_h
-    hwnd := WinGetID("A")
-    title := WinGetTitle("ahk_id " hwnd)
-    if (SubStr(title, 1, 4)=="同花顺(") {
-        return
+
+    ; "A" 是"当前活动窗口"，每次引用都现场问系统要；窗口正在销毁/切换的那几毫秒
+    ; GetForegroundWindow() 会返回 0，WinGetID("A") 就抛 Target window not found。
+    ; 所以只解析一次：WinExist 拿不到返回 0（不抛异常）＋ 短暂重试几次。
+    hwnd := 0
+    loop 5 {
+        hwnd := WinExist("A")
+        if hwnd
+            break
+        Sleep(20)
     }
+    if !hwnd
+        return                      ; 真的没有前台窗口，安静退出，不弹错误框
+
+    ; 后面一律用 hwnd，不再出现 "A"：中途活动窗口变了也不会作用到别的窗口
+    if !WinExist("ahk_id " hwnd)
+        return
+
+    title := WinGetTitle("ahk_id " hwnd)
+    if (SubStr(title, 1, 4)=="同花顺(")
+        return
+
     curX := 0, curY := 0, curW := 0, curH := 0
     WinGetPos(&curX, &curY, &curW, &curH, "ahk_id " hwnd)
     isAtFixedPos := (curX == ok_x && curY == ok_y && curW == ok_w && curH == ok_h)
-    ExStyle := WinGetExStyle("A")
+    ExStyle := WinGetExStyle("ahk_id " hwnd)
+
     if (isAtFixedPos && (ExStyle & 0x8)) {
         if (WindowPositionDict.Has(hwnd)) {
             orig := WindowPositionDict[hwnd]
@@ -2334,11 +2354,11 @@ set_current_window_to_top() {
         WinGetPos(&origX, &origY, &origW, &origH, "ahk_id " hwnd)
         WindowPositionDict[hwnd] := {x: origX, y: origY, w: origW, h: origH}
         WinRestore("ahk_id " hwnd)
-        ;WinMove(ok_x, ok_y, ok_w, ok_h, "A")
-        MoveWindowVisually(ok_x, ok_y, ok_w, ok_h, "A")
-        WinSetAlwaysOnTop(true, "A")
+        MoveWindowVisually(ok_x, ok_y, ok_w, ok_h, "ahk_id " hwnd)
+        WinSetAlwaysOnTop(true, "ahk_id " hwnd)
     }
 }
+
 
 set_fenxi_top() {
     hwnds := WinGetList("ahk_class #32770 ahk_exe hexin.exe")
@@ -2477,7 +2497,7 @@ ths_xiadie_yujin_confirm() {
     if !WinExist("添加预警") {
         switchToTHS()
         CoordMode("Mouse", "Screen")
-        Click(990, 65, "Right")
+        Click(922, 65, "Right")
         Send("+t")
         WinWait("添加预警",, 2)
         try WinActivate("添加预警")
