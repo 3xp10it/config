@@ -25,6 +25,10 @@ g_ctrlHeld  := false      ; 左 Ctrl 是否处于按住状态（区分首次按�
 g_ctrlRepeated := false   ; 本次按住左 Ctrl 期间是否「用过」（自动重复 / Ctrl+J/K 重写）
 g_mouseUsed := false      ; 按住期间是否点过鼠标（CapsLock / 左 Ctrl 共用）
 g_injCtrlUpTick := 0      ; 最近一次 CapsLock 注入 Ctrl up 的时刻（用于忽略对应的 LCtrl Up）
+; SendArrowKey 注入的 Ctrl up/down 也会触发脚本自己的 $~*LCtrl 热键（SendLevel 1 实测挡不住），
+; 用计数器精确抵消：发送前 +1，处理器里遇到就 -1 并原样返回，绝不动任何状态。
+g_injCtrlUpN := 0
+g_injCtrlDownN := 0
 
 ; ---------- 同花顺相关全局变量 ----------
 cmds_should_show_realnews := "0"
@@ -60,15 +64,13 @@ right_ok_x := 2653
 log_Enabled := true
 log_FilePath := "d:\WinHistory.log"
 log_MaxSize := 10 * 1024 * 1024
-log_CtrlDiagPath := "C:\Users\Administrator\ctrl_tap_diag.log"   ; Ctrl 轻敲诊断（TEMP DIAG）
 
 ; ★ 每次启动/重载（含开机自启）都清空上一次的日志，保证看到的是本次运行的记录。
-;   三个日志文件都在这里统一处理，改路径只改上面的变量，不要在别处硬编码。
+;   日志文件都在这里统一处理，改路径只改上面的变量，不要在别处硬编码。
 ;   想保留某一份的历史，就把对应的 FileDelete 注释掉 —— write() 里本来会写一行
 ;   "=== WindowManager 启动/重载 ===" 作分隔，多次运行的记录也能区分开。
 ;   （sk_debug.log 的清空在它自己的定义处，见 SkLogFile。）
 try FileDelete(log_FilePath)
-try FileDelete(log_CtrlDiagPath)
 
 
 
@@ -438,7 +440,7 @@ $*LWin:: {
 ^k::SendArrowKey("Up")
 
 SendArrowKey(key) {
-    global g_capsHeld, g_capsRepeated, g_ctrlRepeated
+    global g_capsHeld, g_capsRepeated, g_ctrlRepeated, g_injCtrlUpN, g_injCtrlDownN
 
     ; 注入之前读物理状态（CapsLock 注入的那个 LCtrl 用 g_capsHeld 兜住）。
     ; 只有会重新按下 LCtrl 时才需要标记：纯右 Ctrl 不涉及「轻敲 = Esc」。
@@ -454,16 +456,20 @@ SendArrowKey(key) {
     }
 
     SendLevel 1
-    ; 1) 抬起逻辑上的 Ctrl
-    if restoreL
+    ; 1) 抬起逻辑上的 Ctrl（先登记，让 $~*LCtrl Up 把自己注入的这一次吃掉）
+    if restoreL {
+        g_injCtrlUpN += 1
         Send "{Blind}{LCtrl up}"
+    }
     if restoreR
         Send "{Blind}{RCtrl up}"
     ; 2) 发方向键：此刻 Ctrl 是抬起的，应用收到的是纯 ↓ / ↑
     Send "{Blind}{" key "}"
-    ; 3) 按回去，用上面捕获的状态，不要再读 GetKeyState
-    if restoreL
+    ; 3) 按回去，同样先登记，让 $~*LCtrl 别把它当成新的按下
+    if restoreL {
+        g_injCtrlDownN += 1
         Send "{Blind}{LCtrl down}"
+    }
     if restoreR
         Send "{Blind}{RCtrl down}"
 }
@@ -1327,7 +1333,14 @@ SetCapsLockState("AlwaysOff")
 }
 
 $~*LCtrl::{
-    global g_mouseUsed, g_capsHeld, g_ctrlHeld, g_ctrlRepeated
+    global g_mouseUsed, g_capsHeld, g_ctrlHeld, g_ctrlRepeated, g_injCtrlDownN
+    ; SendArrowKey 注入的 Ctrl down：这不是一次新的按下，直接吃掉。
+    ; 不拦的话它会把 g_ctrlRepeated 重置成 false、把 g_mouseUsed 清掉，
+    ; 于是物理松开 Ctrl 时就被当成「轻敲」而补发 Esc。
+    if (g_injCtrlDownN > 0) {
+        g_injCtrlDownN -= 1
+        return
+    }
     if (g_capsHeld)
         return
     ; 按住 Ctrl 时键盘会自动重复触发这个热键（每 30ms 一次）。
@@ -1345,22 +1358,20 @@ $~*LCtrl::{
 }
 
 $~*LCtrl Up::{
-    global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated, log_CtrlDiagPath
+    global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated, g_injCtrlUpN
+    ; SendArrowKey 注入的 Ctrl up：连 g_ctrlHeld 都不能清！
+    ; 清了之后，紧接着注入的那个 Ctrl down 会被当成「一次全新的按下」，
+    ; 把 g_ctrlRepeated 重置成 false —— 物理松开 Ctrl 时就误判成轻敲、补发 Esc。
+    ; 按住 J 自动重复时，每按一次 J 都会注入一次 up，全部走这条分支。
+    if (g_injCtrlUpN > 0) {
+        g_injCtrlUpN -= 1
+        return
+    }
     g_ctrlHeld := false
     ; CapsLock 松开时注入的那次 Ctrl up 会异步触发到这里，靠时间戳忽略掉
     if (A_TickCount - g_injCtrlUpTick < 250)
         return
     SetTimer(WatchMouse, 0)
-    ; ===== TEMP DIAG 2026-11-21 (只读日志) =====
-    try FileAppend(
-        A_Hour ":" A_Min ":" A_Sec "." SubStr(A_MSec, 1, 3)
-        . " ctrlUp prior=" A_PriorKey
-        . " repeated=" g_ctrlRepeated
-        . " mouseUsed=" g_mouseUsed
-        . " willEsc=" (!g_ctrlRepeated && !g_mouseUsed && A_PriorKey = "LControl")
-        . "`n",
-        log_CtrlDiagPath)
-    ; ===== END TEMP DIAG =====
     ; 只有「没用过、也没点过鼠标、A_PriorKey 仍是修饰键」的纯轻敲才补发 Esc。
     ; 按过其他键或触发过 Ctrl+J/K 时 repeated 已为 true，不会误发。
     if (!g_ctrlRepeated && !g_mouseUsed && A_PriorKey = "LControl") {
