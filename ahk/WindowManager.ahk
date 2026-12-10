@@ -33,6 +33,12 @@ g_injCtrlDownN := 0
 ; ---------- 同花顺相关全局变量 ----------
 cmds_should_show_realnews := "0"
 win_ctrl_w_should_close_ths_fenxi_window := "0"
+; 「添加预警」：上一次按 Win+Ctrl+S 已经帮用户勾过的行号（1-8，0=没有）。
+; 对话框里的勾选框是自绘的，读状态要逐像素取色，而 PixelGetColor 在 3440 宽的屏上
+; 单次就要 38ms（80 个点 = 3 秒），所以不读像素，改记内存状态：
+; 只有"确定没把窗口关掉、紧接着又按了一次同一行"这种情况才跳过勾选，避免把勾取消掉。
+g_alertRowDone := 0
+g_alertRowTick := 0
 
 ; ---------- 微信相关全局变量 ----------
 WeChatExePath := "C:\Program Files\Tencent\Weixin\Weixin.exe"
@@ -1562,7 +1568,6 @@ switchToChrome(activate := 1) {
         WinSetAlwaysOnTop(true, "ahk_id " chrome_hwnd)
     } else {
         Run("chrome.exe")
-        ;Run('"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="D:\Program Files\chrome_user_data"')
     }
 
     if (hwnd := WinExist("实时新闻 ahk_exe python.exe")) {
@@ -2416,6 +2421,8 @@ ths_fenxi() {
     }
 }
 
+; 注意：Win+Ctrl+S 的「添加预警」已经不再用这个函数了 —— 那个对话框是零子窗口的
+; 全自绘窗口，根本没有 EditWnd，这里必然返回 false。保留着是给别的地方备用。
 GetControlUnderMousePos(&CtrlX?, &CtrlY?, &CtrlW?, &CtrlH?) {
     MouseGetPos(,, &WinID, &ControlClassNN)
     if (ControlClassNN = "EditWnd1" || ControlClassNN = "EditWnd") {
@@ -2501,83 +2508,170 @@ switch_ths_to_fupan() {
     }
 }
 
+; ============================================================================
+;  Win+Ctrl+S「添加预警」：第 1 次打开对话框，第 2 次按一次就「勾选 + 确定」
+; ============================================================================
+; 对话框本身是**全自绘**的（UIA 没有 provider，pywinauto 直接 ElementNotFoundError），
+; 但它里面的 8 个数值输入框是**真窗口**：class=EditWnd，parent 就是这个对话框。
+; ⚠ 这些 EditWnd 是**懒创建**的 —— 没被点过就不存在，所以一开始 EnumChildWindows
+;   返回 0，让人误判成"零子窗口"。点进任意一个输入框之后才会出现。
+;   而且同一个时刻只存在被点中的那一个（y 和该行勾选框的上边框 y 完全重合，
+;   实测 row2：EditWnd 相对 y=134，勾选框 top 也是 134）。
+;
+; 下面的坐标是在 470x466 的对话框上实测的（该窗口无边框，客户区 == 窗口区，
+; ClientToScreen 偏移为 0，所以客户区坐标 == 窗口相对坐标）：
+;   8 个勾选框：x 31..44（中心 37.5），每行高 14，行距 38
+;               第 1 行 y 96..109，top 依次 96 134 172 210 248 286 324 362
+;   确定按钮：  x 141..204，y 431..456（中心 172,443）
+;
+; 逻辑：取**当前有键盘焦点的那个输入框**（也就是闪烁光标所在的行）→ 点该行勾选框
+;       → 点确定。找不到焦点输入框时，退回"按鼠标 y 找最近一行"。
+;
+; 为什么不读像素判断"有没有勾上"：这个屏是 3440x1440，实测 PixelGetColor 单次
+; 要 38ms，读 80 个点就是 3 秒 —— 整个快捷键的"慢"全在这儿。改成记内存状态
+; （g_alertRowDone），0 开销。
+
+; 把「添加预警」激活并等它真的激活（这个窗口偶尔 WinActivate 一次不生效）
+AlertDlgActivate() {
+    hwnd := WinExist("添加预警")
+    if !hwnd
+        return 0
+    if WinActive("ahk_id " hwnd)
+        return hwnd
+    try WinActivate("ahk_id " hwnd)
+    if WinWaitActive("ahk_id " hwnd,, 1)
+        return hwnd
+    try WinActivate("ahk_id " hwnd)
+    if WinWaitActive("ahk_id " hwnd,, 1)
+        return hwnd
+    return 0
+}
+
+; 按窗口相对坐标点一下（一律换算成屏幕坐标，不依赖 CoordMode("Mouse","Window")）
+AlertDlgClick(relX, relY) {
+    hwnd := WinExist("添加预警")
+    if !hwnd
+        return false
+    WinGetPos(&wx, &wy, , , "ahk_id " hwnd)
+    ; 默认的 SetDefaultMouseSpeed 是 2，光标会"滑"过去，肉眼看得见的慢；临时改成 0 瞬移
+    oldSpeed := A_DefaultMouseSpeed
+    SetDefaultMouseSpeed(0)
+    Click(wx + relX, wy + relY, 1)
+    SetDefaultMouseSpeed(oldSpeed)
+    return true
+}
+
+; 把对话框内的 y 换算成行号 1..8（第 1 行勾选框 top=96，行距精确 38）
+AlertDlgRowIdx(y, sy) {
+    i := Round((y / sy - 96) / 38) + 1
+    if (i < 1)
+        i := 1
+    if (i > 8)
+        i := 8
+    return i
+}
+
+; 行号 -> 该行勾选框上边框的 y（基准坐标，调用方再乘 sy）
+AlertDlgRowTop(idx) {
+    return 96 + 38 * (idx - 1)
+}
+
+; 取"光标所在的那个输入框"的行号；拿不到返回 0。
+; 这些 EditWnd 是懒创建的真窗口，同一时刻只存在被点中的那一个，而且一失焦就销毁。
+AlertDlgCaretRow(hwnd, wy, sy) {
+    cn := ""
+    try cn := ControlGetFocus("ahk_id " hwnd)
+    if (cn = "")
+        return 0
+    ; ControlGetFocus 有时返回 ClassNN（"EditWnd1"），有时直接返回 HWND（纯数字），两种都认
+    h := 0
+    if IsInteger(cn)
+        h := Integer(cn)
+    else
+        try h := ControlGetHwnd(cn, "ahk_id " hwnd)
+    ; 只认 EditWnd；焦点在别的控件上就不算
+    if (!h || WinGetClass("ahk_id " h) != "EditWnd")
+        return 0
+    WinGetPos(&cx, &cy, , , "ahk_id " h)
+    return AlertDlgRowIdx(cy - wy, sy)
+}
+
 ths_xiadie_yujin_confirm() {
+    global g_alertRowDone, g_alertRowTick
     ; 关键步骤：在系统看到按键组合前，先发送 Win 和 Ctrl 的抬起事件，避免触发系统自带的win+ctrl的快捷键（对应音频识别）。后来发现是微信的快捷键，在微信中设置取消这个快捷键即可。
     ;Send "{Blind}{LWin up}{RWin up}{LCtrl up}{RCtrl up}"
 
+    CoordMode("Mouse", "Screen")
+
+    ; ---------- 1) 还没有「添加预警」窗口：打开它 ----------
     if !WinExist("添加预警") {
+        g_alertRowDone := 0          ; 新开的对话框，所有勾选框都是空的
         switchToTHS()
-        CoordMode("Mouse", "Screen")
         Click(922, 65, "Right")
         Send("+t")
         WinWait("添加预警",, 2)
-        try WinActivate("添加预警")
-        if WinExist("添加预警") {
-            CoordMode("Mouse", "Window")
-            Click(182, 141, 1)
-            return
-        } else {
+        if !WinExist("添加预警") {
             ToolTip("不存在添加预警窗口@111")
             SetTimer RemoveToolTip, -1000
+            return false
         }
-    } else {
-        if !WinActive("添加预警") {
-            switchToTHS()
-            WinActivate("添加预警")
-            WinWait("添加预警",, 2)
-            if WinExist("添加预警") {
-                CoordMode("Mouse", "Window")
-                Click(182, 141, 1)
-                return
-            } else {
-                ToolTip("不存在添加预警窗口@222")
-                SetTimer RemoveToolTip, -1000
-            }
-        } else {
-            WinGetPos(&WinX, &WinY, &WinWidth, &WinHeight, "添加预警")
-            WinRight := WinX + WinWidth
-            WinBottom := WinY + WinHeight
-            CoordMode("Mouse", "Screen")
-            MouseGetPos(&MouseX, &MouseY)
-            IsMouseInWindow := (MouseX >= WinX && MouseX <= WinRight && MouseY >= WinY && MouseY <= WinBottom)
-            if !IsMouseInWindow {
-                ToolTip("存在添加预警窗口且窗口已激活但鼠标不在该窗口范围内")
-                SetTimer RemoveToolTip, -1000
-                WinActivate("添加预警")
-                WinWait("添加预警",, 2)
-                if WinExist("添加预警") {
-                    CoordMode("Mouse", "Window")
-                    Click(182, 141, 1)
-                    return
-                }
-            }
+        if !AlertDlgActivate() {
+            ToolTip("添加预警窗口激活失败@111")
+            SetTimer RemoveToolTip, -1000
+            return false
         }
+        ; 顺手点一下第 2 行输入框，让窗口拿到焦点（沿用原来的默认落点）
+        AlertDlgClick(182, 141)
+        return true
     }
 
-    MouseMove(-15, 0, 0, "R")
-    ctrlInfo := GetControlUnderMousePos(&x, &y, &w, &h)
-
-    if (!ctrlInfo) {
-        MouseMove(0, -7, 0, "R")
-        ctrlInfo := GetControlUnderMousePos(&x, &y, &w, &h)
-        if (!ctrlInfo) {
-            MouseMove(0, 14, 0, "R")
-            ctrlInfo := GetControlUnderMousePos(&x, &y, &w, &h)
-        }
-        if (!ctrlInfo) {
+    ; ---------- 2) 窗口已经开着：勾选光标所在那一行，然后确定 ----------
+    hwnd := WinExist("添加预警")
+    if !hwnd
+        return false
+    if !AlertDlgActivate() {
+        switchToTHS()
+        if !AlertDlgActivate() {
+            ToolTip("添加预警窗口激活失败@222")
+            SetTimer RemoveToolTip, -1000
             return false
         }
     }
 
-    WinActivate("添加预警")
-    WinWait("添加预警",, 2)
+    WinGetPos(&wx, &wy, &ww, &wh, "添加预警")
+    MouseGetPos(&msx, &msy)
+    relX := msx - wx
+    relY := msy - wy
 
-    newX := ctrlInfo.x - 100
-    targetY := ctrlInfo.y + 9
-    CoordMode("Mouse", "Window")
+    ; 窗口尺寸和量的时候不一样（换 DPI / 换版本）就等比缩放
+    sx := ww / 470
+    sy := wh / 466
 
-    ControlClick("x" newX " y" targetY, "添加预警")
-    ControlClick("x173 y446", "添加预警")
+    ; ---- 定位要勾哪一行 ----
+    ; 优先看"光标所在的输入框"（正在编辑的那行）；找不到就用鼠标位置最近的一行。
+    idx := AlertDlgCaretRow(hwnd, wy, sy)
+    if (idx = 0) {
+        if (relX < 0 || relY < 0 || relX > ww || relY > wh) {
+            ToolTip("先点一下要设的那行输入框（让光标停在那行），再按 Win+Ctrl+S")
+            SetTimer RemoveToolTip, -1500
+            return false
+        }
+        idx := AlertDlgRowIdx(relY, sy)
+    }
+    cbTop := AlertDlgRowTop(idx)
+
+    ; 上一次按的时候已经帮用户勾过同一行、而且窗口到现在还开着（说明"确定"没把窗口关掉）——
+    ; 这种情况就不要再点勾选框了，否则会把勾取消掉。15 秒之外或行号不同都当作新的一次。
+    alreadyDone := (g_alertRowDone = idx) && (A_TickCount - g_alertRowTick < 15000)
+
+    if !alreadyDone {
+        AlertDlgClick(Round(37.5 * sx), Round((cbTop + 6.5) * sy))
+        g_alertRowDone := idx
+        g_alertRowTick := A_TickCount
+        Sleep(40)
+    }
+    AlertDlgClick(Round(172 * sx), Round(443 * sy))
+    return true
 }
 
 
