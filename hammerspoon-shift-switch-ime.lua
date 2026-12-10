@@ -169,6 +169,7 @@ local NEED_REFRESH = {
   -- ["com.hnc.Discord"]           = true,   -- Discord
 }
 
+-- 2026-12-10 临时测试：改回 Hammerspoon 顶焦点，验证焦点抖动是否恢复
 local REFRESH_VIA   = "Hammerspoon"
 local REFRESH_DELAY = 0.02      -- 顶出去多久再让回来（只要够 Hammerspoon 真的拿到前台）
 
@@ -277,8 +278,24 @@ local function release()
   if wasSolo then fire() end        -- fire() 末尾会自己调 refreshFrontApp()
 end
 
+-- REASONLOG: 记录 tap 被掐的原因
+local RLOG = os.getenv("HOME") .. "/.hammerspoon/tap-reason.log"
+local function rlog(msg)
+  local f = io.open(RLOG, "a")
+  if f then f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n"); f:close() end
+end
+-- CGEventTap 禁用事件：0xFFFFFFFE = 超时被系统掐；0xFFFFFFFF = 用户输入禁用
+local TAP_DISABLED_TIMEOUT = 0xFFFFFFFE
+local TAP_DISABLED_INPUT   = 0xFFFFFFFF
+
 local function handle(e)
   local t  = e:getType()
+
+  if t == TAP_DISABLED_TIMEOUT or t == TAP_DISABLED_INPUT then
+    local why = (t == TAP_DISABLED_TIMEOUT) and "TIMEOUT-系统掐断" or "USERINPUT"
+    rlog("DISABLED-EVENT " .. why .. " flags=" .. tostring(e:getFlags()) .. " kc=" .. tostring(e:getKeyCode()))
+    return false
+  end
   local kc = e:getKeyCode()
   local f  = e:getFlags()
 
@@ -339,8 +356,11 @@ end
 hs.imeTap = hs.eventtap.new({
   T.flagsChanged, T.keyDown, T.keyUp,
   T.leftMouseDown, T.rightMouseDown, T.otherMouseDown, T.scrollWheel,
+  TAP_DISABLED_TIMEOUT, TAP_DISABLED_INPUT,
 }, handle)
 hs.imeTap:start()
+hs.tapStartTime = os.time()
+rlog("TAP-START init")
 
 -- 切到 AUTO_EN_APPS 里的 App 时自动回英文
 hs.imeAppWatcher = hs.application.watcher.new(function(_, event, app)
@@ -383,3 +403,33 @@ for _, d in ipairs({2, 5, 10, 20}) do
     hs.imeTap:start()
   end))
 end
+
+-- ---------- WATCHDOG: eventtap 存活自检 + 自愈 ----------
+-- 每 10 秒检查 eventtap 是否还在监听；若被系统静默停掉，自动重建。
+-- 状态写入 ~/.hammerspoon/tap-watchdog.log 便于事后排查。
+hs.tapWatchDog = hs.timer.doEvery(10, function()
+  local alive = false
+  local ok, enabled = pcall(function() return hs.imeTap and hs.imeTap:isEnabled() end)
+  if ok then alive = enabled end
+  local f = io.open(os.getenv("HOME") .. "/.hammerspoon/tap-watchdog.log", "a")
+  if f then
+    f:write(os.date("%Y-%m-%d %H:%M:%S") .. " tap=" .. tostring(alive) .. " ok=" .. tostring(ok) .. "\n")
+    f:close()
+  end
+  if not alive then
+    -- tap 死了：重建并重新启动，同时记下诊断信息
+    rlog("WATCHDOG tap=false ok=" .. tostring(ok) .. " enabled=" .. tostring(enabled) .. " uptime=" .. tostring(os.time() - (hs.tapStartTime or os.time())) .. "s")
+    if hs.imeTap then hs.imeTap:stop() end
+    hs.imeTap = hs.eventtap.new({
+      hs.eventtap.event.types.flagsChanged, hs.eventtap.event.types.keyDown,
+      hs.eventtap.event.types.keyUp,
+      hs.eventtap.event.types.leftMouseDown, hs.eventtap.event.types.rightMouseDown,
+      hs.eventtap.event.types.otherMouseDown, hs.eventtap.event.types.scrollWheel,
+      TAP_DISABLED_TIMEOUT, TAP_DISABLED_INPUT,
+    }, handle)
+    hs.imeTap:start()
+    hs.tapStartTime = os.time()
+    local f2 = io.open(os.getenv("HOME") .. "/.hammerspoon/tap-watchdog.log", "a")
+    if f2 then f2:write(os.date("%Y-%m-%d %H:%M:%S") .. " REBUILD tap restarted\n"); f2:close() end
+  end
+end)
