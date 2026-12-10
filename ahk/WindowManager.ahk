@@ -24,6 +24,12 @@ g_capsRepeated := false   ; 本次按住 CapsLock 期间是否「用过」（自
 g_ctrlHeld  := false      ; 左 Ctrl 是否处于按住状态（区分首次按下与自动重复）
 g_ctrlRepeated := false   ; 本次按住左 Ctrl 期间是否「用过」（自动重复 / Ctrl+J/K 重写）
 g_mouseUsed := false      ; 按住期间是否点过鼠标（CapsLock / 左 Ctrl 共用）
+; ★ A_PriorKey 在「修饰键按下」时不会被更新，只有松开之后才变成 "LControl"。
+;   所以不能直接判断 A_PriorKey = "LControl"（那样只有「连续按两次 Ctrl」才生效，
+;   上一次按的是普通键时就不会补发 Esc）。改成：按下 Ctrl 的瞬间把 A_PriorKey
+;   存成基线，松开时只要它没变过，就说明这期间没按别的键 = 纯轻敲。
+g_ctrlPriorKey := ""      ; 按下左 Ctrl 那一刻的 A_PriorKey（基线）
+g_ctrlDownTick := 0       ; 按下左 Ctrl 的时刻（用于限制「轻敲」的时长）
 g_injCtrlUpTick := 0      ; 最近一次 CapsLock 注入 Ctrl up 的时刻（用于忽略对应的 LCtrl Up）
 ; SendArrowKey 注入的 Ctrl up/down 也会触发脚本自己的 $~*LCtrl 热键（SendLevel 1 实测挡不住），
 ; 用计数器精确抵消：发送前 +1，处理器里遇到就 -1 并原样返回，绝不动任何状态。
@@ -1340,6 +1346,7 @@ SetCapsLockState("AlwaysOff")
 
 $~*LCtrl::{
     global g_mouseUsed, g_capsHeld, g_ctrlHeld, g_ctrlRepeated, g_injCtrlDownN
+    global g_ctrlPriorKey, g_ctrlDownTick
     ; SendArrowKey 注入的 Ctrl down：这不是一次新的按下，直接吃掉。
     ; 不拦的话它会把 g_ctrlRepeated 重置成 false、把 g_mouseUsed 清掉，
     ; 于是物理松开 Ctrl 时就被当成「轻敲」而补发 Esc。
@@ -1360,11 +1367,16 @@ $~*LCtrl::{
     g_ctrlHeld := true
     g_ctrlRepeated := false
     g_mouseUsed := false
+    ; 记下「按下这一刻」的 A_PriorKey 和时刻，供松开时判断是不是纯轻敲。
+    ; A_PriorKey 只在这之后按过别的键时才会变，所以「没变」= 期间没按别的键。
+    g_ctrlPriorKey := A_PriorKey
+    g_ctrlDownTick := A_TickCount
     SetTimer(WatchMouse, 15)
 }
 
 $~*LCtrl Up::{
     global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated, g_injCtrlUpN
+    global g_ctrlPriorKey, g_ctrlDownTick
     ; SendArrowKey 注入的 Ctrl up：连 g_ctrlHeld 都不能清！
     ; 清了之后，紧接着注入的那个 Ctrl down 会被当成「一次全新的按下」，
     ; 把 g_ctrlRepeated 重置成 false —— 物理松开 Ctrl 时就误判成轻敲、补发 Esc。
@@ -1378,9 +1390,16 @@ $~*LCtrl Up::{
     if (A_TickCount - g_injCtrlUpTick < 250)
         return
     SetTimer(WatchMouse, 0)
-    ; 只有「没用过、也没点过鼠标、A_PriorKey 仍是修饰键」的纯轻敲才补发 Esc。
-    ; 按过其他键或触发过 Ctrl+J/K 时 repeated 已为 true，不会误发。
-    if (!g_ctrlRepeated && !g_mouseUsed && A_PriorKey = "LControl") {
+    ; 纯轻敲的三个条件：
+    ;   ① 没用过（没有自动重复、没触发 Ctrl+J/K）
+    ;   ② 没点过鼠标
+    ;   ③ 这期间没按过别的键 —— 判据是 A_PriorKey 仍是按下那一刻的基线。
+    ;      不能再写成 A_PriorKey = "LControl"：修饰键按下时 A_PriorKey 不会更新，
+    ;      只有松开之后才变成 "LControl"，那样「上一次按的是普通键」时就永远不发 Esc。
+    ; 另外加 500ms 上限：按住 Ctrl 想事情再松不算轻敲（正常轻敲都在 200ms 内）。
+    if (!g_ctrlRepeated && !g_mouseUsed
+        && (A_TickCount - g_ctrlDownTick <= 500)
+        && (A_PriorKey = g_ctrlPriorKey || A_PriorKey = "LControl")) {
         Send "{LCtrl up}{Esc}"
     }
 }
