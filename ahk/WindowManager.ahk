@@ -454,6 +454,15 @@ $*LWin:: {
 SendArrowKey(key) {
     global g_capsHeld, g_capsRepeated, g_ctrlRepeated, g_injCtrlUpN, g_injCtrlDownN
 
+    ; ★ 注入前先把计数器清零。
+    ; 原因：注入的 LCtrl up/down 本来会被脚本自己的 $~*LCtrl 热键收到并 -1 抵消，
+    ; 但如果那一次注入根本没产生事件（典型：前台是管理员权限窗口，普通权限的
+    ; SendInput 会被 UIPI 挡掉），计数器就会永久 +1 残留，之后每次按 Ctrl 都被
+    ; 当成「注入事件」吃掉 —— 表现就是「按 Ctrl 不发 Esc，过一会儿又好了」。
+    ; 清零保证最多只残留一次，不会越攒越多（日志里曾连吃 5 次、卡了 3 分钟）。
+    g_injCtrlUpN := 0
+    g_injCtrlDownN := 0
+
     ; 注入之前读物理状态（CapsLock 注入的那个 LCtrl 用 g_capsHeld 兜住）。
     ; 只有会重新按下 LCtrl 时才需要标记：纯右 Ctrl 不涉及「轻敲 = Esc」。
     restoreL := (g_capsHeld || GetKeyState("LCtrl", "P"))
@@ -1344,6 +1353,17 @@ SetCapsLockState("AlwaysOff")
         g_mouseUsed := true
 }
 
+; ★ TEMP DIAG（排查「偶尔按 Ctrl 不发 Esc」）—— 定位完删除
+; 偶发问题，可能需要留几天。超过 2MB 自动清空重来，避免无限增长
+; （一行约 90 字节，正常一天按几百次 Ctrl 也就几十 KB）。
+DiagLog(tag, extra := "") {
+    try {
+        if (FileExist("d:\_ctrldiag.txt") && FileGetSize("d:\_ctrldiag.txt") > 2097152)
+            FileDelete("d:\_ctrldiag.txt")
+        FileAppend(Format("{1}|{2}|{3}`n", A_TickCount, tag, extra), "d:\_ctrldiag.txt", "UTF-8")
+    }
+}
+
 $~*LCtrl::{
     global g_mouseUsed, g_capsHeld, g_ctrlHeld, g_ctrlRepeated, g_injCtrlDownN
     global g_ctrlPriorKey, g_ctrlDownTick
@@ -1351,17 +1371,29 @@ $~*LCtrl::{
     ; 不拦的话它会把 g_ctrlRepeated 重置成 false、把 g_mouseUsed 清掉，
     ; 于是物理松开 Ctrl 时就被当成「轻敲」而补发 Esc。
     if (g_injCtrlDownN > 0) {
-        g_injCtrlDownN -= 1
+        ; 不能只信计数器（注入事件可能被 UIPI 挡掉而收不到，计数会残留）。
+        ; 用物理状态分辨：物理 Ctrl 真的按着 -> 这是真实按下，清零后走正常流程；
+        ; 物理 Ctrl 没按 -> 是 CapsLock 那种纯注入事件，吃掉。
+        if (GetKeyState("LCtrl", "P")) {
+            g_injCtrlDownN := 0
+            g_injCtrlUpN := 0
+        } else {
+            g_injCtrlDownN -= 1
+            DiagLog("Down", "EAT-INJ")
+            return
+        }
+    }
+    if (g_capsHeld) {
+        DiagLog("Down", "SKIP-CAPS")
         return
     }
-    if (g_capsHeld)
-        return
     ; 按住 Ctrl 时键盘会自动重复触发这个热键（每 30ms 一次）。
     ; 重复触发时：绝不能清掉 g_mouseUsed（否则「按住 Ctrl + 点击」的标记被抹掉），
     ; 并置 g_ctrlRepeated = true —— 出现过重复就说明这是「按住」，不可能是轻敲，
     ; 所以 Ctrl+C / Ctrl+V / Ctrl+Tab 等组合键只要按得稍久，松开时就不会误发 Esc。
     if (g_ctrlHeld) {
         g_ctrlRepeated := true
+        DiagLog("Down", "REPEAT")
         return
     }
     g_ctrlHeld := true
@@ -1371,24 +1403,38 @@ $~*LCtrl::{
     ; A_PriorKey 只在这之后按过别的键时才会变，所以「没变」= 期间没按别的键。
     g_ctrlPriorKey := A_PriorKey
     g_ctrlDownTick := A_TickCount
+    ; 顺手记一下当时的前台窗口：如果「不发 Esc」总是发生在某个特定窗口
+    ; （比如以管理员权限运行的远程桌面客户端），那就是 UIPI 把 Send 挡掉了。
+    DiagLog("Down", "NEW prior=" g_ctrlPriorKey " win=" StrReplace(WinGetTitle("A"), "|", "/"))
     SetTimer(WatchMouse, 15)
 }
 
 $~*LCtrl Up::{
     global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated, g_injCtrlUpN
-    global g_ctrlPriorKey, g_ctrlDownTick
+    global g_ctrlPriorKey, g_ctrlDownTick, g_capsHeld, g_injCtrlDownN
     ; SendArrowKey 注入的 Ctrl up：连 g_ctrlHeld 都不能清！
     ; 清了之后，紧接着注入的那个 Ctrl down 会被当成「一次全新的按下」，
     ; 把 g_ctrlRepeated 重置成 false —— 物理松开 Ctrl 时就误判成轻敲、补发 Esc。
     ; 按住 J 自动重复时，每按一次 J 都会注入一次 up，全部走这条分支。
     if (g_injCtrlUpN > 0) {
-        g_injCtrlUpN -= 1
-        return
+        ; 物理 Ctrl 还按着、或者 CapsLock 正按着 -> 这是注入的那次 up，吃掉。
+        ; 物理 Ctrl 已经松开 -> 这是真实的松开，绝不能吃（吃了就漏发 Esc），
+        ; 把可能残留的计数清零后按正常流程走。
+        ; （注入的 up 即使落到这里也不会误发：SendArrowKey 已把 g_ctrlRepeated 置 true。）
+        if (GetKeyState("LCtrl", "P") || g_capsHeld) {
+            g_injCtrlUpN -= 1
+            DiagLog("Up", "EAT-INJ")
+            return
+        }
+        g_injCtrlUpN := 0
+        g_injCtrlDownN := 0
     }
     g_ctrlHeld := false
     ; CapsLock 松开时注入的那次 Ctrl up 会异步触发到这里，靠时间戳忽略掉
-    if (A_TickCount - g_injCtrlUpTick < 250)
+    if (A_TickCount - g_injCtrlUpTick < 250) {
+        DiagLog("Up", "SKIP-TICK")
         return
+    }
     SetTimer(WatchMouse, 0)
     ; 纯轻敲的三个条件：
     ;   ① 没用过（没有自动重复、没触发 Ctrl+J/K）
@@ -1397,11 +1443,25 @@ $~*LCtrl Up::{
     ;      不能再写成 A_PriorKey = "LControl"：修饰键按下时 A_PriorKey 不会更新，
     ;      只有松开之后才变成 "LControl"，那样「上一次按的是普通键」时就永远不发 Esc。
     ; 另外加 500ms 上限：按住 Ctrl 想事情再松不算轻敲（正常轻敲都在 200ms 内）。
+    willSend := 0
     if (!g_ctrlRepeated && !g_mouseUsed
         && (A_TickCount - g_ctrlDownTick <= 500)
         && (A_PriorKey = g_ctrlPriorKey || A_PriorKey = "LControl")) {
         Send "{LCtrl up}{Esc}"
+        willSend := 1
     }
+    DiagLog("Up", Format("prior={1} base={2} dt={3} rep={4} mouse={5} send={6}"
+        , A_PriorKey, g_ctrlPriorKey, A_TickCount - g_ctrlDownTick, g_ctrlRepeated, g_mouseUsed, willSend))
+}
+
+; ★ TEMP DIAG：右 Ctrl 只记录、不做任何事。
+; 如果日志里出现 RDown/RUp 却没有对应的 Down/Up，说明那次按的是右 Ctrl
+; （热键只绑了 LCtrl，右 Ctrl 本来就不会补发 Esc）。
+$~*RCtrl::{
+    DiagLog("RDown", "prior=" A_PriorKey)
+}
+$~*RCtrl Up::{
+    DiagLog("RUp", "prior=" A_PriorKey)
 }
 
 
@@ -2977,12 +3037,32 @@ IsUsableWindowModerate(hwnd) {
     return true
 }
 
-CarefullySetTopMost(hwnd, title) {
+CarefullySetTopMost(hwnd, title, retry := 0) {
     ; 注意，当前函数是不激活目标进程，只是对目标窗口设置置顶
-    if SubStr(title, 1, 4)=="同花顺(" or title="短线精灵"
-        return false
     if !WinExist("ahk_id " hwnd)
         return false
+
+    ; ★ 不要相信调用方传进来的 title：那是事件发生那一刻抓到的字符串。窗口刚 SHOW /
+    ;   刚激活时，应用往往还没 SetWindowText（先 ShowWindow 后设标题），拿到的是空串，
+    ;   而下面的排除只认 "同花顺(" 前缀 —— 空标题必然漏过去，同花顺主窗口就是这么被
+    ;   置顶的（而且全文没有任何地方会取消它，一旦置顶就永久置顶）。
+    ;   所以标题为空时重读一次当前标题；hexin 顶层窗口标题还没出来就延时重判，判不出来不置顶。
+    if (title = "")
+        try title := WinGetTitle("ahk_id " hwnd)
+
+    if SubStr(title, 1, 4)=="同花顺(" or title="短线精灵"
+        return false
+
+    if (title = "" || SubStr(title, 1, 3)="同花顺") {
+        isHexinTop := false
+        try isHexinTop := (WinGetProcessName("ahk_id " hwnd) = "hexin.exe") && !DllCall("GetParent", "ptr", hwnd, "ptr")
+        if isHexinTop {
+            if (retry < 20)
+                SetTimer(() => CarefullySetTopMost(hwnd, "", retry + 1), -150)
+            return false
+        }
+    }
+
     try {
         WinSetAlwaysOnTop(1, "ahk_id " hwnd)
         return true
