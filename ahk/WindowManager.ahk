@@ -88,7 +88,6 @@ log_MaxSize := 10 * 1024 * 1024
 ;   日志文件都在这里统一处理，改路径只改上面的变量，不要在别处硬编码。
 ;   想保留某一份的历史，就把对应的 FileDelete 注释掉 —— write() 里本来会写一行
 ;   "=== WindowManager 启动/重载 ===" 作分隔，多次运行的记录也能区分开。
-;   （sk_debug.log 的清空在它自己的定义处，见 SkLogFile。）
 try FileDelete(log_FilePath)
 
 
@@ -564,19 +563,9 @@ SkNotches  := 200      ; 滚到顶/底发多少个滚轮刻度（Chromium 1 刻�
 SkBatches  := 10       ; 分几次发。1 = 一口气发完（快但会被系统"嘟嘟嘟"），
                        ; 10 = 每次 20 刻度、间隔 12ms，接近人手速度，不响
 SkTip      := false    ; 调试用：触发时左下角弹提示
-SkDebug    := true     ; 调试用：把每次 gg/G 的判定过程写日志（排查偶发失败）
 ; 是否去收 Listary 这类"输入即搜索"的弹窗。改 false 就完全不碰它
 ; （代价：按 g/G 后它的搜索框会留在屏幕上，得自己按 Esc）。
 SkTouchListary := true
-SkLogFile  := A_Temp . "\sk_debug.log"
-try FileDelete(SkLogFile)
-
-SkLog(msg) {
-    global SkDebug, SkLogFile
-    if !SkDebug
-        return
-    try FileAppend(FormatTime(, "HH:mm:ss") . " " . msg . "`n", SkLogFile, "UTF-8")
-}
 
 SkDesc(hwnd) {
     if !hwnd
@@ -630,26 +619,19 @@ SkFocusThiefs := Map(
         SkLastG := 0
         prev := SkGWin
         SkGWin := 0
-        SkLog("gg: 触发 prev=" . SkDesc(prev) . " fg=" . SkDesc(WinExist("A")))
-        if !SkDismissSettled()
-            SkLog("gg: Listary 收不起来，仍尝试滚动")
         target := SkForegroundStable()
-        SkLog("gg: Esc后 fg=" . SkDesc(target))
         if (SkIsThief(target) || SkIsDesktop(target))
             target := SkRootAtCursor()
         ok := SkEligibleFor(target)
-        SkLog("gg: target=" . SkDesc(target) . " eligible=" . ok . " cls=[" . SkFocusCls(target) . "]")
         if (!ok && prev && WinExist("ahk_id " prev)) {
             target := prev
             ok := SkEligibleFor(target)
-            SkLog("gg: 退回prev target=" . SkDesc(target) . " eligible=" . ok)
         }
         if ok {
             SkLastGoodWin := target
             SkScroll("Up", target)
             SkFinalCleanup()      ; 滚完再补收一次晚弹的 Listary（不占关键路径）
-        } else
-            SkLog("gg: 放弃(不可滚)")
+        }
     } else {
         SkLastG := now
         SkGWin := WinExist("A")
@@ -670,17 +652,13 @@ SkFocusThiefs := Map(
     ; 搜索框做文件名过滤），此时前台是 Listary。
     ; ★ 收它必须重试：它弹窗刚出现那几十毫秒里 Esc 会被丢掉，
     ;   一次没关掉就变成"G 被 Listary 拦截"（屏幕留着搜索框）。
-    if !SkDismissSettled()
-        SkLog("G: Listary 收不起来，仍尝试滚动")
     ; ★ 偶发失败的真凶：Esc 让 Listary 销毁弹窗的那一瞬间，系统里没有前台窗口，
     ;   WinExist("A") 会返回 0（日志实测 21:29:05 G: Esc后 fg=0 → target=0 → 放弃）。
     ;   所以这里等一下让前台稳定下来，并保留兜底链。
     target := SkForegroundStable()
-    SkLog("G: Esc后 fg=" . SkDesc(target))
     if (SkIsThief(target) || SkIsDesktop(target))
         target := 0                  ; 抢焦点工具 / 桌面：一律当"没有前台窗口"
     ok := target ? SkEligibleFor(target) : false
-    SkLog("G: target=" . SkDesc(target) . " eligible=" . ok . " cls=[" . SkFocusCls(target) . "]")
 
     ; 兜底链（只在"根本没拿到前台窗口"时启用；真在输入框里打字时绝不兜底，
     ; 否则会去滚别的窗口）
@@ -691,11 +669,9 @@ SkFocusThiefs := Map(
         if (cand && SkEligibleFor(cand)) {
             target := cand
             ok := true
-            SkLog("G: 兜底光标 target=" . SkDesc(target))
         } else if (SkLastGoodWin && WinExist("ahk_id " SkLastGoodWin) && SkEligibleFor(SkLastGoodWin)) {
             target := SkLastGoodWin
             ok := true
-            SkLog("G: 兜底lastGood target=" . SkDesc(target))
         }
     }
 
@@ -703,8 +679,7 @@ SkFocusThiefs := Map(
         SkLastGoodWin := target
         SkScroll("Down", target)
         SkFinalCleanup()          ; 滚完再补收一次晚弹的 Listary（不占关键路径）
-    } else
-        SkLog("G: 放弃(不可滚)")
+    }
 }
 
 ; 等前台窗口稳定（Esc 关窗瞬间会短暂为 0），最多约 120ms
@@ -829,7 +804,6 @@ SkDismissThief() {
             if !SkFocusThiefs.Has(p2)
                 return true
         }
-        SkLog("  dismiss: 第 " . round . " 轮 Esc 没关掉，重试")
     }
     return false
 }
@@ -884,7 +858,6 @@ SkEligibleFor(hwnd) {
 SkScroll(dir, target := 0) {
     global SkNotches, SkBatches, SkTip
     if SkSetScrollPercent(dir, target) {
-        SkLog("  滚动: UIA SetScrollPercent(" . dir . ") 成功")
         if SkTip {
             ToolTip("scroll " dir " (uia)")
             SetTimer(() => ToolTip(), -600)
@@ -904,7 +877,6 @@ SkScroll(dir, target := 0) {
     ;       改成 WM_MOUSEWHEEL 直接投给目标窗口正文区那个点：消息自带坐标，
     ;       一次都不动鼠标。
     if !(target && WinExist("ahk_id " target) && SkWindowCenter(target, &cx, &cy)) {
-        SkLog("  滚动: 拿不到目标窗口的投递坐标，放弃")
         return
     }
     n := (SkBatches < 1) ? 1 : SkBatches
@@ -917,7 +889,6 @@ SkScroll(dir, target := 0) {
         if (A_Index < n)
             Sleep(12)
     }
-    SkLog("  滚动: 滚轮投给目标窗口(" . cx . "," . cy . ")，未移动光标")
     if SkTip {
         ToolTip("scroll " dir " (wheel-post)")
         SetTimer(() => ToolTip(), -600)
@@ -973,7 +944,6 @@ SkSetScrollPercent(dir, target := 0) {
     if SkSetPctFromPoint(pUIA, mx, my, pct, "光标")
         return true
     if (target && SkWindowCenter(target, &cx, &cy)) {
-        SkLog("  uia: 光标处不行，改探窗口中心(" . cx . "," . cy . ")")
         if SkSetPctFromPoint(pUIA, cx, cy, pct, "窗口中心")
             return true
     }
@@ -985,7 +955,6 @@ SkSetPctFromPoint(pUIA, x, y, pct, tag) {
     try {
         pCur := SkElementFromPoint(pUIA, x, y)
         if !pCur {
-            SkLog("  uia[" . tag . "]: ElementFromPoint(" . x . "," . y . ") 返回空")
             return false
         }
         iid := Buffer(16, 0)
@@ -1007,24 +976,14 @@ SkSetPctFromPoint(pUIA, x, y, pct, tag) {
                     ;   实测 21:36:30：setPct(100.0) ret=0，但页面纹丝不动 ——
                     ;   因为命中的是一个"自称可滚、也返回 S_OK"的容器，实际不是
                     ;   用户看的那块列表。所以必须读回真实百分比来验证。
-                    before := SkUIAVertPct(pPat)
                     hr2 := DllCall(SkVtbl(pPat, 4), "ptr", pPat, "double", -1.0, "double", pct, "int")
                     Sleep(15)
                     after := SkUIAVertPct(pPat)
-                    verified := (hr2 = 0 && after >= 0 && Abs(after - pct) <= 2)
-                    result := verified
-                    SkLog("  uia[" . tag . "]: level=" . level . " ct=" . SkUIAIntProp(pCur, 30003)
-                        . " 可滚 setPct(" . pct . ") ret=" . hr2
-                        . " before=" . Round(before, 1) . " after=" . Round(after, 1) . " 生效=" . verified)
-                } else {
-                    SkLog("  uia[" . tag . "]: level=" . level . " 不可滚")
+                    result := (hr2 = 0 && after >= 0 && Abs(after - pct) <= 2)
                 }
                 DllCall(SkVtbl(pPat, 2), "ptr", pPat, "int")
                 if result
                     break
-            } else if (level <= 2) {
-                ; 拿不到 ScrollPattern（元素不支持）：记一下前几层，方便排查
-                SkLog("  uia[" . tag . "]: level=" . level . " 无ScrollPattern hr=" . hr . " ct=" . SkUIAIntProp(pCur, 30003))
             }
             if !pWalker
                 break
