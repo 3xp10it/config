@@ -1361,19 +1361,8 @@ SetCapsLockState("AlwaysOff")
         g_mouseUsed := true
 }
 
-; ★ TEMP DIAG（排查「偶尔按 Ctrl 不发 Esc」）—— 定位完删除
-; 偶发问题，可能需要留几天。超过 2MB 自动清空重来，避免无限增长
-; （一行约 90 字节，正常一天按几百次 Ctrl 也就几十 KB）。
-DiagLog(tag, extra := "") {
-    try {
-        if (FileExist("d:\_ctrldiag.txt") && FileGetSize("d:\_ctrldiag.txt") > 2097152)
-            FileDelete("d:\_ctrldiag.txt")
-        FileAppend(Format("{1}|{2}|{3}`n", A_TickCount, tag, extra), "d:\_ctrldiag.txt", "UTF-8")
-    }
-}
-
 $~*LCtrl::{
-    global g_mouseUsed, g_capsHeld, g_ctrlHeld, g_ctrlRepeated, g_injCtrlDownN
+    global g_mouseUsed, g_capsHeld, g_ctrlHeld, g_ctrlRepeated, g_injCtrlDownN, g_injCtrlUpN
     global g_ctrlPriorKey, g_ctrlDownTick
     ; SendArrowKey 注入的 Ctrl down：这不是一次新的按下，直接吃掉。
     ; 不拦的话它会把 g_ctrlRepeated 重置成 false、把 g_mouseUsed 清掉，
@@ -1387,21 +1376,17 @@ $~*LCtrl::{
             g_injCtrlUpN := 0
         } else {
             g_injCtrlDownN -= 1
-            DiagLog("Down", "EAT-INJ")
             return
         }
     }
-    if (g_capsHeld) {
-        DiagLog("Down", "SKIP-CAPS")
+    if (g_capsHeld)
         return
-    }
     ; 按住 Ctrl 时键盘会自动重复触发这个热键（每 30ms 一次）。
     ; 重复触发时：绝不能清掉 g_mouseUsed（否则「按住 Ctrl + 点击」的标记被抹掉），
     ; 并置 g_ctrlRepeated = true —— 出现过重复就说明这是「按住」，不可能是轻敲，
     ; 所以 Ctrl+C / Ctrl+V / Ctrl+Tab 等组合键只要按得稍久，松开时就不会误发 Esc。
     if (g_ctrlHeld) {
         g_ctrlRepeated := true
-        DiagLog("Down", "REPEAT")
         return
     }
     g_ctrlHeld := true
@@ -1411,9 +1396,6 @@ $~*LCtrl::{
     ; A_PriorKey 只在这之后按过别的键时才会变，所以「没变」= 期间没按别的键。
     g_ctrlPriorKey := A_PriorKey
     g_ctrlDownTick := A_TickCount
-    ; 顺手记一下当时的前台窗口：如果「不发 Esc」总是发生在某个特定窗口
-    ; （比如以管理员权限运行的远程桌面客户端），那就是 UIPI 把 Send 挡掉了。
-    DiagLog("Down", "NEW prior=" g_ctrlPriorKey " win=" StrReplace(WinGetTitle("A"), "|", "/"))
     SetTimer(WatchMouse, 15)
 }
 
@@ -1431,7 +1413,6 @@ $~*LCtrl Up::{
         ; （注入的 up 即使落到这里也不会误发：SendArrowKey 已把 g_ctrlRepeated 置 true。）
         if (GetKeyState("LCtrl", "P") || g_capsHeld) {
             g_injCtrlUpN -= 1
-            DiagLog("Up", "EAT-INJ")
             return
         }
         g_injCtrlUpN := 0
@@ -1439,10 +1420,8 @@ $~*LCtrl Up::{
     }
     g_ctrlHeld := false
     ; CapsLock 松开时注入的那次 Ctrl up 会异步触发到这里，靠时间戳忽略掉
-    if (A_TickCount - g_injCtrlUpTick < 250) {
-        DiagLog("Up", "SKIP-TICK")
+    if (A_TickCount - g_injCtrlUpTick < 250)
         return
-    }
     SetTimer(WatchMouse, 0)
     ; 纯轻敲的三个条件：
     ;   ① 没用过（没有自动重复、没触发 Ctrl+J/K）
@@ -1451,25 +1430,11 @@ $~*LCtrl Up::{
     ;      不能再写成 A_PriorKey = "LControl"：修饰键按下时 A_PriorKey 不会更新，
     ;      只有松开之后才变成 "LControl"，那样「上一次按的是普通键」时就永远不发 Esc。
     ; 另外加 500ms 上限：按住 Ctrl 想事情再松不算轻敲（正常轻敲都在 200ms 内）。
-    willSend := 0
     if (!g_ctrlRepeated && !g_mouseUsed
         && (A_TickCount - g_ctrlDownTick <= 500)
         && (A_PriorKey = g_ctrlPriorKey || A_PriorKey = "LControl")) {
         Send "{LCtrl up}{Esc}"
-        willSend := 1
     }
-    DiagLog("Up", Format("prior={1} base={2} dt={3} rep={4} mouse={5} send={6}"
-        , A_PriorKey, g_ctrlPriorKey, A_TickCount - g_ctrlDownTick, g_ctrlRepeated, g_mouseUsed, willSend))
-}
-
-; ★ TEMP DIAG：右 Ctrl 只记录、不做任何事。
-; 如果日志里出现 RDown/RUp 却没有对应的 Down/Up，说明那次按的是右 Ctrl
-; （热键只绑了 LCtrl，右 Ctrl 本来就不会补发 Esc）。
-$~*RCtrl::{
-    DiagLog("RDown", "prior=" A_PriorKey)
-}
-$~*RCtrl Up::{
-    DiagLog("RUp", "prior=" A_PriorKey)
 }
 
 
