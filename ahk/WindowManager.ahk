@@ -1,5 +1,12 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
+; 热键触发频率上限。默认 70 次 / 2000ms，实测太紧：滚轮类热键（gg/G 滚动、鼠标滚轮连发）
+; 快速滚一下就弹「71 hotkeys have been received in the last 1750ms」确认框，直接打断操作。
+; ★ AHK v2 里这两个是「可写内置变量」，不是 # 指令（#MaxHotkeysPerInterval 是 v1 写法，
+;   在 v2 会报 This line does not contain a recognized action）。默认值：70 / 2000ms。
+; 放到 1000 次 / 1000ms：正常使用（含高速滚轮）碰不到，但真出现 Send 自触发的死循环仍能拦住。
+A_HotkeyInterval := 1000
+A_MaxHotkeysPerInterval := 1000
 DllCall("SetProcessDPIAware")
 ; BT guard globals - defined at top so functions can read them
 BT_WM_WTSSESSION_CHANGE := 0x02B1
