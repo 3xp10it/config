@@ -595,7 +595,8 @@ SkBlacklist := Map(
     "xiadan.exe", 1,       ; 下单
     "WavMain.exe", 1,      ; 指南针
     "mstsc.exe", 1,        ; 远程桌面
-    "NemuPlayer.exe", 1
+    "Weixin.exe", 1,       ; 微信 4.x（实测进程名是 Weixin.exe，不是 WeChat.exe）
+    "WeChat.exe", 1        ; 微信 3.x
 )
 
 SkLastG := 0
