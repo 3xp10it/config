@@ -1,34 +1,48 @@
 
 -- ==============================================================
 -- 放在 Mac 上：~/.hammerspoon/init.lua
+-- 仓库副本：config/init.lua
 --
--- 单按 Shift → 切换 macOS 输入法。
--- 物理键盘和 Synergy 转发的按键都由本脚本处理
+-- Hammerspoon 主配置。目前管四件事：
+--   1. 单按 Shift     → 切换 macOS 输入法（中 / 英）
+--   2. 单按 Ctrl      → 发 Esc
+--   3. 切到指定 App   → 自动回英文输入法（见 AUTO_EN_APPS）
+--   4. 切完补焦点抖动 → 让 iTerm2 / Chrome 重新读输入上下文
+-- 另有两条自愈机制：启动时自动识别中文输入源（discoverZH）；
+-- eventtap 存活自检（WATCHDOG，被系统 disable 后自动重开）。
+--
+-- 物理键盘和 Deskflow / Synergy 转发的按键都由本脚本处理
 -- （Karabiner 里原来那条 left_command → ctrl+shift+z 已经删掉，
 --   现在只有一个地方管这件事，不再有双触发和配置分散的问题）。
 --
--- 为什么判定要比 Command 严：
+-- ---- 为什么 Shift 的判定要严 ----
 --   Shift 是打字时最忙的修饰键，除了「按下别的键」之外，还有两类
 --   不产生 keyDown 的用法会误触发：
 --     · Shift + 鼠标点击（框选、Shift+点链接、Shift+拖拽）
 --     · Shift + 滚轮（横向滚动）
 --   所以 eventtap 里额外监听了鼠标事件，见 handle()。
 --
--- 中文输入源怎么来的：
+-- ---- 单按 Ctrl → Esc 为什么要延迟 30ms ----
+--   Windows 那边 WindowManager.ahk 也实现了同一个功能（本机键盘要用）。
+--   Deskflow 把 Ctrl 转发到 Mac 时两边都可能发 Esc，就会打两次。
+--   所以 Mac 侧延后 30ms 再发，发之前检查这期间有没有外部 Esc 进来
+--   （escPending 标志），有就认输不发 —— 谁先到算谁的。
+--
+-- ---- 中文输入源怎么来的 ----
 --   Hammerspoon 1.0+ 是 Lua 5.4，没有 LuaJIT 的 ffi，枚举不了 TIS；
 --   defaults 那张 plist 又只登记 Apple 自家的输入法，看不到第三方输入法。
 --   所以：发 Ctrl+Shift+Z 让系统轮转输入源，转到中文就记下它的 ID，
---   然后恢复原状。全程自动，不做缓存（删掉的输入法 ID 依然"长得合法"，
+--   然后恢复原状。全程自动，不做缓存（删掉的输入法 ID 依然「长得合法」，
 --   缓存下来只会指着一个已经不存在的东西）。
 --
--- 为什么要补焦点抖动：
+-- ---- 为什么要补焦点抖动 ----
 --   iTerm2 / Chrome 这类自己实现输入栈的 App，不会在输入源变更时
 --   重建输入上下文，只在窗口重新成为 key window 时才重读。
 --   表现：菜单栏显示中文，打出来还是英文。
 --   办法：借 Hammerspoon（无窗口的后台程序）顶一下焦点，再切回来。
 --
--- 「切到某些 App 自动回英文」也在本脚本里做（AUTO_EN_APPS），
--- 不用 Keyboard Maestro——这样抖动期间可以临时屏蔽，两者不会打架。
+-- 「切到某些 App 自动回英文」也在这里做（AUTO_EN_APPS），
+-- 不用 Keyboard Maestro —— 这样抖动期间可以临时屏蔽，两者不会打架。
 -- ==============================================================
 
 local T = hs.eventtap.event.types
