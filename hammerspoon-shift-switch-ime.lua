@@ -224,6 +224,51 @@ end
 --   「按着 Shift 又按了个特殊键」，solo 清不掉，松开就切了输入法。
 local SHIFT_KC = { [56] = true, [60] = true }   -- 左 / 右 Shift
 
+-- ---------- 单按 Ctrl → Esc ----------
+-- 语义与 Windows 上 WindowManager.ahk 里的一致：单按补 Esc；期间按过任何键、
+-- 点过鼠标、滚过滚轮、或者还按着别的修饰键，都不补。
+--
+-- 左 Ctrl 59 / 右 Ctrl 62。Deskflow 转发修饰键时 keycode 是 0，
+-- 所以「是不是 Ctrl」主要靠 flags 里的 ctrl 位判断，kc 只用来排除
+-- 「Ctrl 自己算不算夹带按键」。
+local CTRL_KC      = { [59] = true, [62] = true }
+local CTRL_TAP_MAX = 0.5          -- 按住超过这个时长（秒）就不算轻敲
+local ctrlPressed  = false
+local ctrlSolo     = false
+local ctrlDownAt   = 0
+local escPending   = false        -- 有一次 Esc 正在等待发送（用来和 Windows 侧去重）
+
+local function ctrlArm()
+  ctrlPressed, ctrlSolo = true, true
+  ctrlDownAt = hs.timer.secondsSinceEpoch()
+  -- 兜底：万一收不到松开事件，3 秒后自动复位
+  hs.timer.doAfter(3, function()
+    if ctrlPressed then ctrlPressed, ctrlSolo = false, false end
+  end)
+end
+
+local function ctrlRelease()
+  local wasSolo = ctrlSolo
+  local dt = hs.timer.secondsSinceEpoch() - ctrlDownAt
+  ctrlPressed, ctrlSolo = false, false
+  if wasSolo and dt <= CTRL_TAP_MAX then
+    -- 延迟 30ms 再发。原因：Windows 上的 WindowManager.ahk 也会补一个 Esc，
+    -- 经 Deskflow 转发过来通常只要几毫秒。先等一等，这期间如果收到了外部 Esc
+    -- （见 handle 的 keyDown 分支），就把自己这次取消掉，避免 vim 响铃。
+    -- AHK 那边没发（它的钩子被 Deskflow 抢在后面、收不到按键）时，这里照常发。
+    -- 30ms 是为了手感：局域网转发实测 <10ms，留三倍余量就够，肉眼基本无感。
+    escPending = true
+    hs.timer.doAfter(0.03, function()
+      if escPending then
+        escPending = false
+        -- 53 = escape。此时 Ctrl 已经松开，显式给空修饰表，发出去是纯 Esc。
+        hs.eventtap.event.newKeyEvent({}, 53, true):post()
+        hs.eventtap.event.newKeyEvent({}, 53, false):post()
+      end
+    end)
+  end
+end
+
 local pressed = false
 local solo    = false          -- 按下期间有没有夹带其它键 / 鼠标动作
 
@@ -303,10 +348,23 @@ local function handle(e)
   if t == T.leftMouseDown or t == T.rightMouseDown
      or t == T.otherMouseDown or t == T.scrollWheel then
     if pressed then solo = false end
+    if ctrlPressed then ctrlSolo = false end
     return false
   end
 
   if t == T.flagsChanged then
+    -- ★ Ctrl 单按 = Esc。和下面 Shift 的逻辑各用一套状态，互不干扰。
+    if f.ctrl and not ctrlPressed then
+      -- Ctrl 刚按下；同时按着别的修饰键就是组合键，不算轻敲
+      if not (f.cmd or f.alt or f.shift) then ctrlArm() end
+    elseif f.ctrl and ctrlPressed then
+      -- Ctrl 已经按着，这次是别的修饰键变化 -> 组合键
+      if f.cmd or f.alt or f.shift then ctrlSolo = false end
+    elseif ctrlPressed then
+      -- Ctrl 松开
+      ctrlRelease()
+    end
+
     if f.shift then
       -- kc=0 也认：Synergy 转发修饰键时用的是 keycode 0
       if (SHIFT_KC[kc] or kc == 0) and not (f.cmd or f.alt or f.ctrl) then
@@ -333,6 +391,11 @@ local function handle(e)
   end
 
   if t == T.keyDown then
+    -- 外部（AHK 经 Deskflow 转发）已经发过 Esc：取消自己那次待发的，避免双发响铃
+    if kc == 53 and escPending then
+      escPending = false
+      return false
+    end
     -- Magic Keyboard 没有独立 forward delete：把 Deskflow 转发的
     -- Shift+Backspace（kc=51 带 shift）改发 forward delete（kc=117）。
     -- 必须在这里 return true 吃掉原事件，否则 MacVim 会先向左删一格。
@@ -345,6 +408,9 @@ local function handle(e)
     -- 注意这里用 SHIFT_KC 而不是任何含 0 的表：kc=0 是字母 A。
     if not SHIFT_KC[kc] and pressed then
       solo = false
+    end
+    if not CTRL_KC[kc] and ctrlPressed then
+      ctrlSolo = false
     end
     return false
   end
