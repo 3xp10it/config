@@ -624,6 +624,10 @@ SkFocusThiefs := Map(
     global SkEnabled, SkLastG, SkTimeoutMs, SkGWin, SkLastGoodWin
     if !SkEnabled
         return
+    ; ★ Chrome 里不接管 gg：交给 Vimium 自己处理，AHK 只放行、不介入。
+    ; 两套逻辑同时响应同一个键没有意义，而且 AHK 的钩子会改变按键投递时序。
+    if WinActive("ahk_exe chrome.exe")
+        return
     now := A_TickCount
     if (SkLastG && (now - SkLastG) <= SkTimeoutMs) {
         SkLastG := 0
@@ -652,6 +656,12 @@ SkFocusThiefs := Map(
 ~+g:: {
     global SkEnabled, SkLastGoodWin
     if !SkEnabled
+        return
+    ; ★ Chrome 里不接管 G：交给 Vimium 自己处理。
+    ; 关键在下面那句 KeyWait("Shift", "T0.5") —— 它会把 AHK 的钩子线程阻塞最多
+    ; 0.5 秒，期间 Shift / G 的投递时序被打乱，可能让输入法把「Shift 轻点 + 字母」
+    ; 判成中英切换并打开输入法上下文（对应的表现是会打开Windows TSF 的输入法 UI 窗口），之后页面上的字母键全被组词吃掉进入这个UI 窗口
+    if WinActive("ahk_exe chrome.exe")
         return
     ; 先等物理 Shift 松开（最多 0.5 秒）。等不到就直接放弃，
     ; 宁可这次不滚，也绝不注入 Shift up/down 把键盘状态搞乱。
