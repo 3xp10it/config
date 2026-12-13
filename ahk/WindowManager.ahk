@@ -2974,26 +2974,32 @@ CarefullySetTopMost(hwnd, title, retry := 0) {
     if !WinExist("ahk_id " hwnd)
         return false
 
-    ; ★ 不要相信调用方传进来的 title：那是事件发生那一刻抓到的字符串。窗口刚 SHOW /
-    ;   刚激活时，应用往往还没 SetWindowText（先 ShowWindow 后设标题），拿到的是空串，
-    ;   而下面的排除只认 "同花顺(" 前缀 —— 空标题必然漏过去，同花顺主窗口就是这么被
-    ;   置顶的（而且全文没有任何地方会取消它，一旦置顶就永久置顶）。
-    ;   所以标题为空时重读一次当前标题；hexin 顶层窗口标题还没出来就延时重判，判不出来不置顶。
+    ; ★ 同花顺一律不置顶：按进程名一刀切，不再靠标题判断。
+    ;   以前是按标题排除（空标题 / "同花顺(" 开头），必然漏 —— 窗口刚 SHOW 时应用还没
+    ;   SetWindowText，标题可能是空串；标题也可能是别的样子。实测同花顺的 Menu(#32770)
+    ;   窗口出现 15 毫秒就被置顶了，就是因为它的标题既不是空、也不以 "同花顺" 开头。
+    ;   而标题判断一旦漏掉，全文没有任何地方会取消置顶 —— 一旦置顶就永久置顶。
+    ;   例外用白名单：只有下面这些类名的 hexin 窗口才照常置顶，其余一律不置顶。
+    ;   以后发现还有该置顶的同花顺窗口，把它的类名加进这个 Map 就行。
+    ;   判据换成进程名后不需要再重读标题、也不需要 retry 延时重判了，窗口一出现就能定性。
+    static HexinTopAllowed := Map(
+        "#32770", 1,              ; 所属板块 / 添加预警 / 大单棱镜 / 预警结果 / 弹出菜单 等对话框
+        "system_setting_dlg", 1   ; 系统设置
+    )
+
     if (title = "")
         try title := WinGetTitle("ahk_id " hwnd)
 
-    if SubStr(title, 1, 4)=="同花顺(" or title="短线精灵"
+    if (title = "短线精灵")
         return false
 
-    if (title = "" || SubStr(title, 1, 3)="同花顺") {
-        isHexinTop := false
-        try isHexinTop := (WinGetProcessName("ahk_id " hwnd) = "hexin.exe") && !DllCall("GetParent", "ptr", hwnd, "ptr")
-        if isHexinTop {
-            if (retry < 20)
-                SetTimer(() => CarefullySetTopMost(hwnd, "", retry + 1), -150)
-            return false
-        }
+    procName := "", winClass := ""
+    try {
+        procName := WinGetProcessName("ahk_id " hwnd)
+        winClass := WinGetClass("ahk_id " hwnd)
     }
+    if (procName = "hexin.exe" && !HexinTopAllowed.Has(winClass))
+        return false
 
     try {
         WinSetAlwaysOnTop(1, "ahk_id " hwnd)
