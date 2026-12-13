@@ -91,6 +91,16 @@ log_MaxSize := 10 * 1024 * 1024
 try FileDelete(log_FilePath)
 
 
+; ---------- 同花顺置顶白名单 ----------
+; 规则：hexin.exe 的窗口一律不置顶（按进程名一刀切，不看标题 —— 标题在窗口刚 SHOW
+; 时可能还是空串，靠标题排除必然漏），只有这里列出的类名才照常置顶。
+; 以后发现还有该置顶的同花顺窗口，把它的类名加进来就行，不用改判断逻辑。
+HexinTopAllowed := Map(
+    "#32770", 1,              ; 所属板块 / 添加预警 / 大单棱镜 / 预警结果 / 弹出菜单 等对话框
+    "system_setting_dlg", 1   ; 系统设置
+)
+
+
 
 ; ---------- 窗口事件监视器相关全局变量 ----------
 listview := 0
@@ -2970,6 +2980,8 @@ IsUsableWindowModerate(hwnd) {
 }
 
 CarefullySetTopMost(hwnd, title, retry := 0) {
+    global HexinTopAllowed
+
     ; 注意，当前函数是不激活目标进程，只是对目标窗口设置置顶
     if !WinExist("ahk_id " hwnd)
         return false
@@ -2979,14 +2991,8 @@ CarefullySetTopMost(hwnd, title, retry := 0) {
     ;   SetWindowText，标题可能是空串；标题也可能是别的样子。实测同花顺的 Menu(#32770)
     ;   窗口出现 15 毫秒就被置顶了，就是因为它的标题既不是空、也不以 "同花顺" 开头。
     ;   而标题判断一旦漏掉，全文没有任何地方会取消置顶 —— 一旦置顶就永久置顶。
-    ;   例外用白名单：只有下面这些类名的 hexin 窗口才照常置顶，其余一律不置顶。
-    ;   以后发现还有该置顶的同花顺窗口，把它的类名加进这个 Map 就行。
+    ;   例外看文件顶部的 HexinTopAllowed 白名单。
     ;   判据换成进程名后不需要再重读标题、也不需要 retry 延时重判了，窗口一出现就能定性。
-    static HexinTopAllowed := Map(
-        "#32770", 1,              ; 所属板块 / 添加预警 / 大单棱镜 / 预警结果 / 弹出菜单 等对话框
-        "system_setting_dlg", 1   ; 系统设置
-    )
-
     if (title = "")
         try title := WinGetTitle("ahk_id " hwnd)
 
