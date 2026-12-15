@@ -97,7 +97,8 @@ try FileDelete(log_FilePath)
 ; 以后发现还有该置顶的同花顺窗口，把它的类名加进来就行，不用改判断逻辑。
 HexinTopAllowed := Map(
     "#32770", 1,              ; 所属板块 / 添加预警 / 大单棱镜 / 预警结果 / 弹出菜单 等对话框
-    "system_setting_dlg", 1   ; 系统设置
+    "system_setting_dlg", 1,  ; 系统设置
+    "add_alert_dlg", 1        ; 添加预警
 )
 
 
