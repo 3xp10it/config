@@ -96,9 +96,10 @@ try FileDelete(log_FilePath)
 ; 时可能还是空串，靠标题排除必然漏），只有这里列出的类名才照常置顶。
 ; 以后发现还有该置顶的同花顺窗口，把它的类名加进来就行，不用改判断逻辑。
 HexinTopAllowed := Map(
-    "#32770", 1,              ; 所属板块 / 添加预警 / 大单棱镜 / 预警结果 / 弹出菜单 等对话框
-    "system_setting_dlg", 1,  ; 系统设置
-    "add_alert_dlg", 1        ; 添加预警
+    "#32770", 1,                  ; 所属板块 / 添加预警 / 大单棱镜 / 预警结果 / 弹出菜单 等对话框
+    "system_setting_dlg", 1,      ; 系统设置
+    "add_alert_dlg", 1,           ; 添加预警
+    "alert_result_list_dlg" ,1    ; 预警结果
 )
 
 
@@ -1512,6 +1513,23 @@ KillMuMuProcesses() {
 }
 
 ; ============================================================
+; WorkBuddy 结束进程
+; 进程名是 WorkBuddyAI-app.exe（旧代码写的 WorkBuddyAI.exe 永远匹配不上）。
+; Electron 多进程：主进程 + gpu/utility/renderer/crashpad 若干，还会派生
+; node.exe / sandbox-cli.exe / sandbox-center.exe / betterleaks.exe / editor_sdk.exe。
+; 另外 AHK v2 的 ProcessClose("名字") 一次只结束一个同名进程（实测 3 个 notepad
+; 只死 1 个），所以要循环或直接用 taskkill /T 连进程树一起杀。
+; ============================================================
+KillWorkBuddyProcesses() {
+    Loop 3 {
+        try RunWait(A_ComSpec ' /c taskkill /F /T /IM WorkBuddyAI-app.exe >nul 2>&1', , 'Hide')
+        Sleep(150)
+        if !ProcessExist("WorkBuddyAI-app.exe")
+            break
+    }
+}
+
+; ============================================================
 ; 智能关闭窗口热键
 ; ============================================================
 $^w::SmartClose()
@@ -2725,8 +2743,9 @@ SmartClose() {
     }
 
     ; WorkBuddy：Ctrl+W 关不掉它的窗口，直接结束进程（Electron 多进程，按名字杀全部）
-    if (processName = "WorkBuddyAI.exe") {
-        ProcessClose("WorkBuddyAI.exe")
+    ; 注意进程名是 WorkBuddyAI-app.exe，不是 WorkBuddyAI.exe
+    if (processName = "WorkBuddyAI-app.exe") {
+        KillWorkBuddyProcesses()
         return
     }
 
