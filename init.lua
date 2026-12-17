@@ -46,6 +46,12 @@
 -- ==============================================================
 
 local T = hs.eventtap.event.types
+-- ===== 常驻诊断：按键链路日志（只在按键时写，抓现行用）=====
+local KLOG = os.getenv("HOME") .. "/.hammerspoon/key-trace.log"
+local function klog(msg)
+  local f = io.open(KLOG, "a")
+  if f then f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n"); f:close() end
+end
 
 local EN = "com.apple.keylayout.US"
 
@@ -189,9 +195,11 @@ local REFRESH_DELAY = 0.02      -- 顶出去多久再让回来（只要够 Hamme
 
 local function refreshFrontApp()
   local app = hs.application.frontmostApplication()
+  klog("REFRESH-IN bid=" .. tostring(app and app:bundleID()))
   if not app then return end
 
   local bid = app:bundleID()
+  klog("REFRESH-BID need=" .. tostring(NEED_REFRESH[bid]) .. " pivot=" .. REFRESH_VIA)
   if not bid or not NEED_REFRESH[bid] then return end
 
   local pivot = hs.application.get(REFRESH_VIA)
@@ -199,9 +207,12 @@ local function refreshFrontApp()
 
   dancing = true                  -- 先屏蔽自动切英文，再动焦点
 
+  klog("ACT before=" .. tostring(app:bundleID()) .. " pivot=" .. REFRESH_VIA)
   pivot:activate()
 
   hs.imeRefreshTimer = hs.timer.doAfter(REFRESH_DELAY, function()
+    local fm = hs.application.frontmostApplication()
+    klog("POST-PIVOT frontmost=" .. tostring(fm and fm:bundleID()))
     local back = hs.application.get(bid)
     if back then back:activate() end
 
@@ -263,6 +274,7 @@ end
 
 local function ctrlRelease()
   local wasSolo = ctrlSolo
+  klog("CTRL-RELEASE solo=" .. tostring(wasSolo) .. " dt=" .. tostring(hs.timer.secondsSinceEpoch() - ctrlDownAt))
   local dt = hs.timer.secondsSinceEpoch() - ctrlDownAt
   ctrlPressed, ctrlSolo = false, false
   if wasSolo and dt <= CTRL_TAP_MAX then
@@ -275,6 +287,7 @@ local function ctrlRelease()
     hs.timer.doAfter(0.03, function()
       if escPending then
         escPending = false
+        klog("ESC-SEND")
         -- 53 = escape。此时 Ctrl 已经松开，显式给空修饰表，发出去是纯 Esc。
         hs.eventtap.event.newKeyEvent({}, 53, true):post()
         hs.eventtap.event.newKeyEvent({}, 53, false):post()
@@ -302,16 +315,20 @@ end
 
 local function fire()
   hs.timer.doAfter(SWITCH_DELAY, function()
+    klog("FIRE ZH=" .. tostring(ZH) .. " cur=" .. tostring(hs.keycodes.currentSourceID()))
     if not ZH then
       -- 中文输入源还没识别出来：退回系统快捷键轮转，不让 Shift 失效
+      klog("FIRE-NOZH fallback pressSwitch")
       pressSwitch()
       return
     end
 
     local cur    = hs.keycodes.currentSourceID()
     local target = (cur == ZH) and EN or ZH
+    klog("TARGET=" .. tostring(target))
 
     if hs.keycodes.currentSourceID(target) == false then
+      klog("SET-FAIL target unavailable")
       -- 这个 ID 已经不可用了（换了输入法、或者卸载了）。重新识别，
       -- 识别完会自动切到新的中文输入法，用户不用管。
       print("[IME] 输入源已失效，正在重新识别…")
@@ -326,12 +343,14 @@ local function fire()
       return
     end
 
+    klog("PRE-REFRESH cur=" .. tostring(hs.keycodes.currentSourceID()))
     refreshFrontApp()
   end)
 end
 
 local function release()
   local wasSolo = solo
+  klog("RELEASE solo=" .. tostring(wasSolo))
   pressed, solo = false, false
 
   if wasSolo then fire() end        -- fire() 末尾会自己调 refreshFrontApp()
@@ -369,6 +388,7 @@ local function handle(e)
   if t == T.flagsChanged then
     -- ★ Ctrl 单按 = Esc。和下面 Shift 的逻辑各用一套状态，互不干扰。
     if f.ctrl and not ctrlPressed then
+      klog("CTRL-DOWN kc=" .. tostring(kc))
       -- Ctrl 刚按下；同时按着别的修饰键就是组合键，不算轻敲
       if not (f.cmd or f.alt or f.shift) then ctrlArm() end
     elseif f.ctrl and ctrlPressed then
@@ -380,6 +400,7 @@ local function handle(e)
     end
 
     if f.shift then
+      klog("SHIFT-DOWN kc=" .. tostring(kc))
       -- kc=0 也认：Synergy 转发修饰键时用的是 keycode 0
       if (SHIFT_KC[kc] or kc == 0) and not (f.cmd or f.alt or f.ctrl) then
         if not pressed then armPress() end
@@ -389,6 +410,7 @@ local function handle(e)
       end
     else
       if pressed then
+        klog("SHIFT-UP kc=" .. tostring(kc))
         -- 松开时还按着别的修饰键 → 组合键，不是单按
         if f.cmd or f.alt or f.ctrl then solo = false end
         release()
@@ -408,6 +430,7 @@ local function handle(e)
     -- 外部（AHK 经 Deskflow 转发）已经发过 Esc：取消自己那次待发的，避免双发响铃
     if kc == 53 and escPending then
       escPending = false
+      klog("ESC-SKIP external")
       return false
     end
     -- Magic Keyboard 没有独立 forward delete：把 Deskflow 转发的
@@ -416,6 +439,20 @@ local function handle(e)
     if kc == 51 and f.shift then
       hs.eventtap.event.newKeyEvent(117, true):post()
       hs.eventtap.event.newKeyEvent(117, false):post()
+      return true
+    end
+    -- Deskflow 从 Windows 转发 F10/F11/F12 (kc=109/103/111) 过来时是「标准功能键」，
+    -- macOS 不把它们当音量键（音量走的是媒体键事件）。这里改发对应系统媒体键。
+    -- 只转单按（不带 cmd/alt/ctrl），避免误伤组合键。
+    if kc >= 100 and kc <= 150 then
+      klog("FKEY kc=" .. tostring(kc) .. " cmd=" .. tostring(f.cmd) .. " alt=" .. tostring(f.alt) .. " ctrl=" .. tostring(f.ctrl) .. " shift=" .. tostring(f.shift))
+    end
+    local VOLKEY = { [109] = "MUTE", [103] = "SOUND_DOWN", [111] = "SOUND_UP" }
+    local volkey = VOLKEY[kc]
+    if volkey and not (f.cmd or f.alt or f.ctrl) then
+      klog("FKEY kc=" .. tostring(kc) .. " -> " .. volkey)
+      hs.eventtap.event.newSystemKeyEvent(volkey, true):post()
+      hs.eventtap.event.newSystemKeyEvent(volkey, false):post()
       return true
     end
     -- 按下任何「真正的」按键，说明不是单按。
