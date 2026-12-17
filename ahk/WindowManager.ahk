@@ -82,7 +82,6 @@ right_ok_x := 2653
 
 log_Enabled := true
 log_FilePath := "d:\WinHistory.log"
-log_MaxSize := 10 * 1024 * 1024
 
 ; ★ 每次启动/重载（含开机自启）都清空上一次的日志，保证看到的是本次运行的记录。
 ;   日志文件都在这里统一处理，改路径只改上面的变量，不要在别处硬编码。
@@ -866,7 +865,10 @@ SkEligibleFor(hwnd) {
         ;   资源管理器误判成"在输入框里"→ 偶尔不滚（已实测复现）。
         if (hwnd != WinExist("A"))
             return true
-        return !SkUIAIsEdit()
+        ; ★ 用 OrUnknown 版本：UIA 拿不到结论时当「在输入框里」→ 不滚。
+        ;   实测 WorkBuddy（Electron）重启后第一次 gg 会误滚：Chromium 的 UIA
+        ;   provider 是懒加载的，首次查询拿不到结果，被当成「非编辑态」放行。
+        return !SkUIAIsEditOrUnknown()
     }
 
     return true
@@ -1085,21 +1087,66 @@ SkUIAVertPct(pPat) {
     return d
 }
 
-; 焦点元素是 Edit(50004) 或 ComboBox(50003) → 编辑态
-SkUIAIsEdit() {
+; 查一次 UIA 焦点元素的 ControlType。
+; 返回 ControlType（>=0）；拿不到结论返回 -1。
+;   50004 = Edit，50003 = ComboBox，50030 = Document，等等。
+SkUIAIsEditRaw() {
     try {
         pUIA := SkUIACreate()
         if !pUIA
-            return false
+            return -1
         pElem := 0
         if (DllCall(SkVtbl(pUIA, 8), "ptr", pUIA, "ptr*", &pElem, "int") != 0 || !pElem)
-            return false
+            return -1
         ct := SkUIAIntProp(pElem, 30003)          ; UIA_ControlTypePropertyId
         DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")   ; Release
-        return (ct = 50004 || ct = 50003)
+        if (ct < 0)
+            return -1
+        return ct
     } catch {
-        return false
+        return -1
     }
+}
+
+; 焦点在输入框里吗？
+; ★ Electron / Chromium 的 UIA provider 是懒加载的：进程刚启动、第一次被
+;   查询时 GetFocusedElement 可能拿不到结果。所以拿不到结论就重试几次
+;   （第一次调用本身会触发 provider 初始化）。
+; 语义：「判不了就不擦」（见上面 WinF 补救）→ 拿不到结论当「不是编辑态」。
+SkUIAIsEdit() {
+    Loop 3 {
+        ct := SkUIAIsEditRaw()
+        if (ct >= 0)
+            return (ct = 50004 || ct = 50003)
+        Sleep 20
+    }
+    return false
+}
+
+; 同上，但语义反过来：「判不了就别滚」（gg / G 用）。
+; 在输入框里误滚比漏滚烦人得多，拿不到结论就当「是编辑态」→ 不滚。
+; ★ 实测踩坑：WorkBuddy（Electron）重启后第一次 gg 会误滚。除了 provider
+;   未就绪返回失败，Chromium 还可能在刚启动时把焦点元素报成 Document(50030)
+;   这个「占位」—— 而真正的网页正文焦点也是 Document，两者只能靠重试区分：
+;   重试后变成 Edit 就是编辑框，重试后还是 Document 就是真的网页正文。
+SkUIAIsEditOrUnknown() {
+    sawDoc := false
+    Loop 3 {
+        ct := SkUIAIsEditRaw()
+        if (ct = 50004 || ct = 50003)
+            return true
+        if (ct = 50030) {          ; Document：可能是占位，重试
+            sawDoc := true
+            Sleep 20
+            continue
+        }
+        if (ct >= 0)
+            return false           ; 明确非编辑态（Pane / Button / ...）
+        Sleep 20                   ; -1：UIA 调用失败，重试
+    }
+    if sawDoc
+        return false               ; 重试后仍是 Document → 真的网页正文
+    return true                    ; 一直失败 → 保守当编辑态，不滚
 }
 
 ; ============================================================
@@ -1122,11 +1169,9 @@ SkUIAIsEdit() {
     if (lastBPressTime = 0 || timeDiff > 3000) {
         ; 超时或首次：重置基准历史为当前history的副本
         baseHistory := history.Clone()
-        ;write("按 #b - 超时/首次，重置基准历史，长度: " baseHistory.Length)
         isTimeout := true
     } else {
         ; 未超时，继续使用现有基准历史
-        ;write("按 #b - 未超时，继续使用基准历史，长度: " baseHistory.Length)
         isTimeout := false
     }
 
@@ -1152,11 +1197,9 @@ SkUIAIsEdit() {
     logBase := ""
     for h in baseHistory
         logBase .= Format("0x{:X} ", h)
-    ;write("按 #b - 基准历史: " logBase)
     logDedup := ""
     for h in dedupHistory
         logDedup .= Format("0x{:X} ", h)
-    ;write("按 #b - 去重 dedupHistory: " logDedup)
 
     ; 获取当前活动窗口
     currHwnd := WinExist("A")
@@ -1173,7 +1216,6 @@ SkUIAIsEdit() {
         if CarefullySetTopMost(latestHwnd, title) {
             lastBPressTime := currentTime
             lastBWindow := latestHwnd
-            ;write("按 #b - 激活最小化最新窗口: " Format("0x{:X}", latestHwnd))
             return
         }
     }
@@ -1182,7 +1224,6 @@ SkUIAIsEdit() {
     if (isTimeout) {
         ; 超时：从最新窗口的前一个开始
         startIndex := dedupHistory.Length - 1
-        ;write("按 #b - 超时，起始索引: " startIndex)
     } else {
         ; 未超时：从上一次激活的窗口的前一个开始
         lastIndex := 0
@@ -1195,10 +1236,8 @@ SkUIAIsEdit() {
         if (lastIndex = 0) {
             ; 上次窗口不在基准历史中，重置从最新前一个
             startIndex := dedupHistory.Length - 1
-            ;write("按 #b - 上次窗口不在基准历史，重置从最新前一个")
         } else {
             startIndex := lastIndex - 1
-            ;write("按 #b - 未超时，从上一次窗口 " Format("0x{:X}", lastBWindow) " 的前一个开始，索引: " startIndex)
         }
     }
 
@@ -1211,7 +1250,6 @@ SkUIAIsEdit() {
             continue
         }
         if WinExist("ahk_id " targetHwnd) {
-            ;write("按 #b - 准备激活目标句柄: " Format("0x{:X}", targetHwnd))
             WinRestore("ahk_id " targetHwnd)
             WinActivate("ahk_id " targetHwnd)
             title := WinGetTitle("ahk_id " targetHwnd)
@@ -1233,7 +1271,6 @@ SkUIAIsEdit() {
             continue
         }
         if WinExist("ahk_id " targetHwnd) {
-            ;write("按 #b - 准备激活目标句柄（从末尾）: " Format("0x{:X}", targetHwnd))
             WinRestore("ahk_id " targetHwnd)
             WinActivate("ahk_id " targetHwnd)
             title := WinGetTitle("ahk_id " targetHwnd)
@@ -1569,7 +1606,7 @@ print_old(string) {
 }
 
 write(message) {
-    global log_Enabled, log_FilePath, log_MaxSize
+    global log_Enabled, log_FilePath
 
     if !log_Enabled
         return
@@ -2446,7 +2483,6 @@ set_fenxi_top() {
     if (targetHwnd) {
         WinActivate("ahk_id " targetHwnd)
         WinSetAlwaysOnTop(1, "ahk_id " targetHwnd)
-        ;write("置顶了同花顺分析对话框（标题为空，尺寸314x116）")
     }
 }
 
@@ -3206,7 +3242,6 @@ EventMessageHandler(wParam, lParam, msg, hwnd) {
         } else if (procName=="hexin.exe" && class=="#32770") {
             try {
                 WinGetPos(&winX, &winY, &winW, &winH, "ahk_id " hwndTarget)
-                ;write("hexin.exe #32770 window:" . winX . "," . winY . "," . winW . "," . winH)
                 if (winW==480 && winH==360) {
                     WinClose("ahk_id " hwndTarget)
                 } else if (winW==280 && winH==180) {
