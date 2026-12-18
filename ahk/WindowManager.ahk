@@ -2131,38 +2131,44 @@ switchToTHS() {
     
     ths_hwnd := WinExist("同花顺\(.*\).* ahk_exe hexin.exe")
     if (ths_hwnd) {
+        ;2026-12-18:必须先按当前z序把"压在同花顺上面"的窗口处理掉,再WinActivate(ths_hwnd)。
+        ;原来先WinActivate再GetBlockingWindows:WinActivate会把同花顺提到所有非置顶窗口之上,
+        ;而GetBlockingWindows只统计"同花顺之上"的窗口(z序在目标窗口之后的直接break),
+        ;结果原本压在同花顺上面的非置顶窗口(例如MuMu模拟器)会被漏掉,不会最小化。
+        ;先算blockers并最小化,再把同花顺激活到最前,对所有窗口通用,不针对某个窗口写特例。
+        if (WinGetMinMax("ahk_id " ths_hwnd) = -1)
+            WinRestore("ahk_id " ths_hwnd)
+        blockers := GetBlockingWindows(ths_hwnd)
+        if (blockers.Length > 0) {
+            for hwnd in blockers {
+                if WinExist("ahk_id " hwnd) {
+                    title := WinGetTitle("ahk_id " hwnd)
+                    processName := WinGetProcessName("ahk_id " hwnd)
+                    winClass := WinGetClass("ahk_id " hwnd)
+                    ;if (processName != "hexin.exe" && (processName != "stockapp.exe" || InStr(title, "guba_jiucai_xueqiu")) && title != "quick_program.ahk") {
+                    ;2026-11-17: 跳过 tl50 的键盘精灵(#32770, 标题空)。它是置顶窗口,一定压在同花顺上面,
+                    ;以前会被下面 WinMinimize 掉;而最小化会让 tl50 的 DuiLib 布局塌掉(Edit 宽度变 0),
+                    ;用户切回 tl50 后精灵只剩一条残条、敲字只出系统"叮",必须按 Esc 才能重建。这里直接不管它。
+                    if (processName != "hexin.exe" && !(processName = "tl50v2.exe" && winClass = "#32770" && title = "") && (title != "陈小群" && title != "下单" && title != "排板" && title != "大单异动" && title != "实时新闻" && title != "涨停股" && title != "股票池" && title != "概念" && title != "风向标" && title != "个股新闻") && title != "quick_program.ahk") {
+                        if (processName == "chrome.exe") {
+                            Style := WinGetStyle("ahk_id " hwnd)
+                            if (!(Style & 0x20000000)) {
+                                ;switchToChrome之后会导致焦点移动到chrome上，如果再快速切换到hexin.exe后再快速输入股票代码会导致只能输入部分字符串，例如dfcf只会成功输入cf，所以这里不能激活chrome只能把它移个位置
+                                switchToChrome(0)
+                            }
+                        } else {
+                            WinMinimize("ahk_id " hwnd)
+                        }
+
+                    }
+                }
+            }
+        }
         WinActivate("ahk_id " ths_hwnd)
         ;有时下面这行执行的时候同花顺会挂，所以加个try
         try WinMove(-7, 1, 1968, 1446, "ahk_id " ths_hwnd)
     } else {
         Run(THS_path)
-    }
-
-    blockers := GetBlockingWindows(ths_hwnd)
-    if (blockers.Length > 0) {
-        for hwnd in blockers {
-            if WinExist("ahk_id " hwnd) {
-                title := WinGetTitle("ahk_id " hwnd)
-                processName := WinGetProcessName("ahk_id " hwnd)
-                winClass := WinGetClass("ahk_id " hwnd)
-                ;if (processName != "hexin.exe" && (processName != "stockapp.exe" || InStr(title, "guba_jiucai_xueqiu")) && title != "quick_program.ahk") {
-                ;2026-11-17: 跳过 tl50 的键盘精灵(#32770, 标题空)。它是置顶窗口,一定压在同花顺上面,
-                ;以前会被下面 WinMinimize 掉;而最小化会让 tl50 的 DuiLib 布局塌掉(Edit 宽度变 0),
-                ;用户切回 tl50 后精灵只剩一条残条、敲字只出系统"叮",必须按 Esc 才能重建。这里直接不管它。
-                if (processName != "hexin.exe" && !(processName = "tl50v2.exe" && winClass = "#32770" && title = "") && (title != "陈小群" && title != "下单" && title != "排板" && title != "大单异动" && title != "实时新闻" && title != "涨停股" && title != "股票池" && title != "概念" && title != "风向标" && title != "个股新闻") && title != "quick_program.ahk") {
-                    if (processName == "chrome.exe") {
-                        Style := WinGetStyle("ahk_id " hwnd)
-                        if (!(Style & 0x20000000)) {
-                            ;switchToChrome之后会导致焦点移动到chrome上，如果再快速切换到hexin.exe后再快速输入股票代码会导致只能输入部分字符串，例如dfcf只会成功输入cf，所以这里不能激活chrome只能把它移个位置
-                            switchToChrome(0)
-                        }
-                    } else {
-                        WinMinimize("ahk_id " hwnd)
-                    }
-
-                }
-            }
-        }
     }
 
     SetTitleMatchMode(2)
