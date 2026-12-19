@@ -8,8 +8,9 @@
 --   2. 单按 Ctrl      → 发 Esc
 --   3. 切到指定 App   → 自动回英文输入法（见 AUTO_EN_APPS）
 --   4. 切完补焦点抖动 → 让 iTerm2 / Chrome 重新读输入上下文
--- 另有两条自愈机制：启动时自动识别中文输入源（discoverZH）；
--- eventtap 存活自检（WATCHDOG，被系统 disable 后自动重开）。
+-- 自愈机制：启动时识别中文输入源（discoverZH + 重试）；eventtap 启动兜底（重复 start）。
+-- fail-fast：任何地方发现 ZH 为 nil（启动重试后 / 运行中切换时），屏幕持续警告并停用整个脚本；
+-- 绝不静默假切换（已移除 fallback pressSwitch），要么真切换，要么显式报错。
 --
 -- 物理键盘和 Deskflow / Synergy 转发的按键都由本脚本处理
 -- （Karabiner 里原来那条 left_command → ctrl+shift+z 已经删掉，
@@ -46,6 +47,7 @@
 -- ==============================================================
 
 local T = hs.eventtap.event.types
+hs.alert.closeAll()  -- reload 恢复时清掉上次 fail-fast 的持久警告
 -- ===== 常驻诊断：按键链路日志（只在按键时写，抓现行用）=====
 local KLOG = os.getenv("HOME") .. "/.hammerspoon/key-trace.log"
 local function klog(msg)
@@ -79,19 +81,38 @@ end
 local ZH             -- 当前认定的中文输入源，识别完成后才有值
 local discovering = false
 
+-- ===== ZH=nil 现场诊断（只在异常时写，抓"为什么 nil"）=====
+-- 关键：必须在失败那一刻记下系统输入源列表，否则事后系统就绪现场就没了。
+local ZHDIAG = os.getenv("HOME") .. "/.hammerspoon/zh-nil.log"
+local luaBootAt = os.time()
+local function zhdiag(where, extra)
+  local plist = hs.execute("defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null") or "(read failed)"
+  local f = io.open(ZHDIAG, "a")
+  if not f then return end
+  f:write(string.format("%s [%s] ZH=nil uptime=%ds discovering=%s cur=%s%s\n",
+    os.date("%Y-%m-%d %H:%M:%S"), where, os.time() - luaBootAt,
+    tostring(discovering), tostring(hs.keycodes.currentSourceID()),
+    extra and (" " .. extra) or ""))
+  f:write("  AppleEnabledInputSources:\n")
+  for line in plist:gmatch("[^\n]+") do f:write("    " .. line .. "\n") end
+  f:write("  ---\n")
+  f:close()
+end
+
 -- 开机时先从系统已启用的输入源列表里直接确定中文输入源。
 -- 不能只靠 discoverZH 的异步轮转：开机初期 System Events 响应慢，
 -- 轮转可能卡住（discovering 永远为 true），ZH 就一直是 nil，
 -- 而 fire() 遇到 nil 会放弃切换 —— 表现就是按 Shift 完全没反应。
 local function detectZHFromPlist()
   local out = hs.execute("defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null")
-  if not out then return nil end
+  if not out then zhdiag("detect-plist-read-fail"); return nil end
   for id in out:gmatch('"Input Mode" = "([^"]+)"') do
     if isChinese(id) then return id end
   end
   for id in out:gmatch('"Bundle ID" = "([^"]+)"') do
     if isChinese(id) then return id end
   end
+  zhdiag("detect-plist-no-chinese")  -- 列表里没匹配到中文(开机未就绪 / 输入法非 Apple 自家)
   return nil
 end
 ZH = detectZHFromPlist()
@@ -127,6 +148,7 @@ local function discoverZH(done)
     if id then
       print("[IME] 中文输入源 = " .. id .. "（轮转识别）")
     else
+      zhdiag("discover-rotated-fail", "tries=" .. tostring(tries))
       print("[IME] 自动识别失败：轮转完所有输入源都没找到中文输入法")
     end
     done(id)
@@ -317,9 +339,9 @@ local function fire()
   hs.timer.doAfter(SWITCH_DELAY, function()
     klog("FIRE ZH=" .. tostring(ZH) .. " cur=" .. tostring(hs.keycodes.currentSourceID()))
     if not ZH then
-      -- 中文输入源还没识别出来：退回系统快捷键轮转，不让 Shift 失效
-      klog("FIRE-NOZH fallback pressSwitch")
-      pressSwitch()
+      -- 中文输入源不可用：绝不静默假切换，直接 fail-fast（警告 + 全停用）
+      klog("FIRE-NOZH fail-fast")
+      hs.zhFailFast("按 Shift 时中文输入法识别失败(ZH=nil)")
       return
     end
 
@@ -331,6 +353,7 @@ local function fire()
       klog("SET-FAIL target unavailable")
       -- 这个 ID 已经不可用了（换了输入法、或者卸载了）。重新识别，
       -- 识别完会自动切到新的中文输入法，用户不用管。
+      zhdiag("set-fail", "target=" .. tostring(target))
       print("[IME] 输入源已失效，正在重新识别…")
       ZH = nil
       discovering = false
@@ -356,24 +379,8 @@ local function release()
   if wasSolo then fire() end        -- fire() 末尾会自己调 refreshFrontApp()
 end
 
--- REASONLOG: 记录 tap 被掐的原因
-local RLOG = os.getenv("HOME") .. "/.hammerspoon/tap-reason.log"
-local function rlog(msg)
-  local f = io.open(RLOG, "a")
-  if f then f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n"); f:close() end
-end
--- CGEventTap 禁用事件：0xFFFFFFFE = 超时被系统掐；0xFFFFFFFF = 用户输入禁用
-local TAP_DISABLED_TIMEOUT = 0xFFFFFFFE
-local TAP_DISABLED_INPUT   = 0xFFFFFFFF
-
 local function handle(e)
   local t  = e:getType()
-
-  if t == TAP_DISABLED_TIMEOUT or t == TAP_DISABLED_INPUT then
-    local why = (t == TAP_DISABLED_TIMEOUT) and "TIMEOUT-系统掐断" or "USERINPUT"
-    rlog("DISABLED-EVENT " .. why .. " flags=" .. tostring(e:getFlags()) .. " kc=" .. tostring(e:getKeyCode()))
-    return false
-  end
   local kc = e:getKeyCode()
   local f  = e:getFlags()
 
@@ -473,11 +480,8 @@ end
 hs.imeTap = hs.eventtap.new({
   T.flagsChanged, T.keyDown, T.keyUp,
   T.leftMouseDown, T.rightMouseDown, T.otherMouseDown, T.scrollWheel,
-  TAP_DISABLED_TIMEOUT, TAP_DISABLED_INPUT,
 }, handle)
 hs.imeTap:start()
-hs.tapStartTime = os.time()
-rlog("TAP-START init")
 
 -- 切到 AUTO_EN_APPS 里的 App 时自动回英文
 hs.imeAppWatcher = hs.application.watcher.new(function(_, event, app)
@@ -507,6 +511,26 @@ end
 discoverZH(function(id) ZH = id end)
 retryDiscover(6)
 
+-- ---------- ZH 识别失败 fail-fast ----------
+-- 统一 fail-fast：任何地方发现 ZH 不可用（启动重试后 / 运行中切换时）都走这里——
+-- 屏幕持续警告 + 停用整个脚本，幂等只触发一次。绝不静默假切换。
+function hs.zhFailFast(reason)
+  if hs.zhBroken then return end
+  hs.zhBroken = true
+  klog("FATAL " .. tostring(reason) .. " - fail fast, disabling all")
+  zhdiag("failfast", reason)
+  hs.alert.show("[Hammerspoon 错误] " .. tostring(reason) .. "\nShift 切换已停用,请 reload 或重启 Hammerspoon",
+    hs.alert.defaultStyle, hs.screen.mainScreen(), 99999)
+  if hs.imeTap then hs.imeTap:stop() end
+  if hs.imeAppWatcher then hs.imeAppWatcher:stop() end
+end
+
+local ZH_FAIL_GRACE = 25  -- 秒;晚于所有重试(最晚 20s),留 5s 余量
+hs.zhFailTimer = hs.timer.doAfter(ZH_FAIL_GRACE, function()
+  if ZH then return end
+  hs.zhFailFast("启动后中文输入法识别失败(ZH=nil)")
+end)
+
 
 -- ---------- eventtap 启动兜底 ----------
 -- 开机 / 登录初期 Hammerspoon 自启时，TCC 辅助功能授权有时还没就绪，
@@ -520,33 +544,3 @@ for _, d in ipairs({2, 5, 10, 20}) do
     hs.imeTap:start()
   end))
 end
-
--- ---------- WATCHDOG: eventtap 存活自检 + 自愈 ----------
--- 每 10 秒检查 eventtap 是否还在监听；若被系统静默停掉，自动重建。
--- 状态写入 ~/.hammerspoon/tap-watchdog.log 便于事后排查。
-hs.tapWatchDog = hs.timer.doEvery(10, function()
-  local alive = false
-  local ok, enabled = pcall(function() return hs.imeTap and hs.imeTap:isEnabled() end)
-  if ok then alive = enabled end
-  local f = io.open(os.getenv("HOME") .. "/.hammerspoon/tap-watchdog.log", "a")
-  if f then
-    f:write(os.date("%Y-%m-%d %H:%M:%S") .. " tap=" .. tostring(alive) .. " ok=" .. tostring(ok) .. "\n")
-    f:close()
-  end
-  if not alive then
-    -- tap 死了：重建并重新启动，同时记下诊断信息
-    rlog("WATCHDOG tap=false ok=" .. tostring(ok) .. " enabled=" .. tostring(enabled) .. " uptime=" .. tostring(os.time() - (hs.tapStartTime or os.time())) .. "s")
-    if hs.imeTap then hs.imeTap:stop() end
-    hs.imeTap = hs.eventtap.new({
-      hs.eventtap.event.types.flagsChanged, hs.eventtap.event.types.keyDown,
-      hs.eventtap.event.types.keyUp,
-      hs.eventtap.event.types.leftMouseDown, hs.eventtap.event.types.rightMouseDown,
-      hs.eventtap.event.types.otherMouseDown, hs.eventtap.event.types.scrollWheel,
-      TAP_DISABLED_TIMEOUT, TAP_DISABLED_INPUT,
-    }, handle)
-    hs.imeTap:start()
-    hs.tapStartTime = os.time()
-    local f2 = io.open(os.getenv("HOME") .. "/.hammerspoon/tap-watchdog.log", "a")
-    if f2 then f2:write(os.date("%Y-%m-%d %H:%M:%S") .. " REBUILD tap restarted\n"); f2:close() end
-  end
-end)
