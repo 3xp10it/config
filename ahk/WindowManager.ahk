@@ -1566,8 +1566,13 @@ KillMuMuProcesses() {
 ; node.exe / sandbox-cli.exe / sandbox-center.exe / betterleaks.exe / editor_sdk.exe。
 ; 另外 AHK v2 的 ProcessClose("名字") 一次只结束一个同名进程（实测 3 个 notepad
 ; 只死 1 个），所以要循环或直接用 taskkill /T 连进程树一起杀。
+; ★ 2026-12-19：先走托盘菜单「退出 WorkBuddy」优雅退出（QuitWorkBuddyViaTray），
+;   强杀 taskkill 只作兜底 —— 实测 /F 强杀后 WorkBuddy 2~5 秒会被重新拉起，
+;   窗口关了托盘图标还在（用户看到「没能完全退出」）。
 ; ============================================================
 KillWorkBuddyProcesses() {
+    if QuitWorkBuddyViaTray()
+        return
     Loop 3 {
         try RunWait(A_ComSpec ' /c taskkill /F /T /IM WorkBuddyAI-app.exe >nul 2>&1', , 'Hide')
         Sleep(150)
@@ -1579,6 +1584,71 @@ KillWorkBuddyProcesses() {
     ;   会残留一个 crashpad-handler 让托盘图标还在。再按名字扫一遍（不带 /T）。
     if ProcessExist("WorkBuddyAI-app.exe")
         try RunWait(A_ComSpec ' /c taskkill /F /IM WorkBuddyAI-app.exe >nul 2>&1', , 'Hide')
+}
+
+; 通过托盘右键菜单「退出 WorkBuddy」让 WorkBuddy 优雅退出。全部退出返回 true。
+; 原理（2026-12-19 实测，Electron 37）：
+;   - 托盘图标挂在主进程的隐藏窗口 Electron_NotifyIconHostWindow 上；
+;   - 回调消息是 WM_APP+1 (0x8001)，图标 id=3（Electron kBaseIconId=2 起，实测 3）；
+;   - 向宿主窗口 PostMessage(0x8001, 3, WM_RBUTTONDOWN=0x0204) 等价于右键点了托盘图标
+;     → 弹出托盘右键菜单（JS 异步构建，约 0.3~0.8s）；
+;   - 菜单最后一项就是「退出 WorkBuddy」：发 End 选中最后一项，再 Enter 触发，
+;     走的是 app.quit() 正常退出流程（isQuitting=true），不会再被拉起。
+QuitWorkBuddyViaTray() {
+    ; ★ 托盘宿主窗口是隐藏窗口：DetectHiddenWindows 必须开着才能 WinExist / PostMessage
+    ;   （关了会报 "Target window not found. Specifically: ahk_id xxx"）
+    oldDHW := A_DetectHiddenWindows
+    DetectHiddenWindows(true)
+    host := WinExist("ahk_class Electron_NotifyIconHostWindow ahk_exe WorkBuddyAI-app.exe")
+    if !host {
+        DetectHiddenWindows(oldDHW)
+        write("QuitWorkBuddyViaTray: 未找到 Electron_NotifyIconHostWindow")
+        return false
+    }
+    menuHwnd := 0
+    for iconId in [3, 2, 4, 5] {      ; 正常第一次就中；多试几个 id 防图标编号变化
+        PostMessage(0x8001, iconId, 0x0204, , "ahk_id " host)
+        Loop 15 {
+            Sleep(100)
+            menuHwnd := FindTrayMenuWindow()
+            if menuHwnd
+                break
+        }
+        if menuHwnd
+            break
+    }
+    DetectHiddenWindows(oldDHW)
+    if !menuHwnd {
+        write("QuitWorkBuddyViaTray: 托盘菜单未弹出")
+        return false
+    }
+    Sleep(100)
+    Send("{End}")                     ; 最后一项 = 退出 WorkBuddy
+    Sleep(80)
+    Send("{Enter}")
+    ; 等 WorkBuddy 全部退出（app.quit 清理一般 1~3s，最长 10s）
+    Loop 80 {
+        Sleep(100)
+        if !ProcessExist("WorkBuddyAI-app.exe") {
+            write("QuitWorkBuddyViaTray: 托盘退出成功")
+            return true
+        }
+    }
+    write("QuitWorkBuddyViaTray: 等了 8s 进程还在，转兜底强杀")
+    return false
+}
+
+; 托盘菜单 = WorkBuddy 进程的一个可见窗口（class Chrome_WidgetWin_1、标题为空、非主窗口）
+FindTrayMenuWindow() {
+    try {
+        for hwnd in WinGetList("ahk_exe WorkBuddyAI-app.exe") {
+            if !DllCall("IsWindowVisible", "ptr", hwnd)
+                continue
+            if (WinGetClass("ahk_id " hwnd) = "Chrome_WidgetWin_1" && WinGetTitle("ahk_id " hwnd) = "")
+                return hwnd
+        }
+    }
+    return 0
 }
 
 ; ============================================================
@@ -2800,7 +2870,8 @@ SmartClose() {
         }
     }
 
-    ; WorkBuddy：Ctrl+W 关不掉它的窗口，直接结束进程（Electron 多进程，按名字杀全部）
+    ; WorkBuddy：Ctrl+W 关不掉它的窗口，走托盘菜单「退出 WorkBuddy」优雅退出，
+    ; 走不通再强杀（见 KillWorkBuddyProcesses / QuitWorkBuddyViaTray）
     ; 注意进程名是 WorkBuddyAI-app.exe，不是 WorkBuddyAI.exe
     if (processName = "WorkBuddyAI-app.exe") {
         KillWorkBuddyProcesses()
