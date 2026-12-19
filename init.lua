@@ -48,10 +48,10 @@
 
 local T = hs.eventtap.event.types
 hs.alert.closeAll()  -- reload 恢复时清掉上次 fail-fast 的持久警告
--- ===== 常驻诊断：按键链路日志（只在按键时写，抓现行用）=====
-local KLOG = os.getenv("HOME") .. "/.hammerspoon/key-trace.log"
+-- ===== 常驻诊断：统一日志（按键链路 + ZH=nil 现场，只写这一个文件）=====
+local IMELOG = os.getenv("HOME") .. "/.hammerspoon/hs.log"
 local function klog(msg)
-  local f = io.open(KLOG, "a")
+  local f = io.open(IMELOG, "a")
   if f then f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n"); f:close() end
 end
 
@@ -83,20 +83,15 @@ local discovering = false
 
 -- ===== ZH=nil 现场诊断（只在异常时写，抓"为什么 nil"）=====
 -- 关键：必须在失败那一刻记下系统输入源列表，否则事后系统就绪现场就没了。
-local ZHDIAG = os.getenv("HOME") .. "/.hammerspoon/zh-nil.log"
 local luaBootAt = os.time()
 local function zhdiag(where, extra)
   local plist = hs.execute("defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null") or "(read failed)"
-  local f = io.open(ZHDIAG, "a")
-  if not f then return end
-  f:write(string.format("%s [%s] ZH=nil uptime=%ds discovering=%s cur=%s%s\n",
-    os.date("%Y-%m-%d %H:%M:%S"), where, os.time() - luaBootAt,
-    tostring(discovering), tostring(hs.keycodes.currentSourceID()),
-    extra and (" " .. extra) or ""))
-  f:write("  AppleEnabledInputSources:\n")
-  for line in plist:gmatch("[^\n]+") do f:write("    " .. line .. "\n") end
-  f:write("  ---\n")
-  f:close()
+  klog(string.format("[%s] ZH=nil uptime=%ds discovering=%s cur=%s%s",
+    where, os.time() - luaBootAt, tostring(discovering),
+    tostring(hs.keycodes.currentSourceID()), extra and (" " .. extra) or ""))
+  klog("  AppleEnabledInputSources:")
+  for line in plist:gmatch("[^\n]+") do klog("    " .. line) end
+  klog("  ---")
 end
 
 -- 开机时先从系统已启用的输入源列表里直接确定中文输入源。
