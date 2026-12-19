@@ -152,6 +152,7 @@ PorcessIMEDICT := Map(
     "Weixin.exe","中文",
     "notepad.exe","中文",
     "chrome.exe","中文",
+    "WorkBuddyAI-app.exe","中文",
 )
 
 
@@ -650,6 +651,12 @@ SkFocusThiefs := Map(
     } else {
         SkLastG := now
         SkGWin := WinExist("A")
+        ; ★ 预热 UIA：Chromium/Electron 的 AXTree 是懒加载的，第一次查询才构建。
+        ;   第一个 g 到第二个 g 之间通常有几百 ms，先触发一次，第二个 g 判定时就绪了。
+        try {
+            if (WinGetClass("ahk_id " SkGWin) ~= "i)^Chrome_WidgetWin")
+                SkUIAIsEditRaw()
+        }
     }
 }
 
@@ -868,7 +875,8 @@ SkEligibleFor(hwnd) {
         ; ★ 用 OrUnknown 版本：UIA 拿不到结论时当「在输入框里」→ 不滚。
         ;   实测 WorkBuddy（Electron）重启后第一次 gg 会误滚：Chromium 的 UIA
         ;   provider 是懒加载的，首次查询拿不到结果，被当成「非编辑态」放行。
-        return !SkUIAIsEditOrUnknown()
+        r := SkUIAIsEditOrUnknown(hwnd)
+        return !r
     }
 
     return true
@@ -1125,24 +1133,26 @@ SkUIAIsEdit() {
 
 ; 同上，但语义反过来：「判不了就别滚」（gg / G 用）。
 ; 在输入框里误滚比漏滚烦人得多，拿不到结论就当「是编辑态」→ 不滚。
-; ★ 实测踩坑：WorkBuddy（Electron）重启后第一次 gg 会误滚。除了 provider
-;   未就绪返回失败，Chromium 还可能在刚启动时把焦点元素报成 Document(50030)
-;   这个「占位」—— 而真正的网页正文焦点也是 Document，两者只能靠重试区分：
-;   重试后变成 Edit 就是编辑框，重试后还是 Document 就是真的网页正文。
-SkUIAIsEditOrUnknown() {
+; ★ 实测踩坑（2026-12-19 日志）：WorkBuddy（Electron）重启后第一次 gg 时，
+;   UIA 连续 3 次都返回 Document(50030)，60ms 的重试窗口不够，被当成网页正文
+;   放行 → 误滚。Chromium 刚启动时 AXTree 还没建好，这段时间的 Document 是
+;   「占位」不是「正文」，光看 ControlType 分不出来。
+;   处理：拿到 Document 时多等一会儿再查（最多 5 次 × 50ms），
+;   等 AXTree 建好后就会返回 Edit；真的网页正文则会一直是 Document。
+SkUIAIsEditOrUnknown(hwnd := 0) {
     sawDoc := false
-    Loop 3 {
+    Loop 5 {
         ct := SkUIAIsEditRaw()
         if (ct = 50004 || ct = 50003)
             return true
         if (ct = 50030) {          ; Document：可能是占位，重试
             sawDoc := true
-            Sleep 20
+            Sleep 50
             continue
         }
         if (ct >= 0)
             return false           ; 明确非编辑态（Pane / Button / ...）
-        Sleep 20                   ; -1：UIA 调用失败，重试
+        Sleep 50                   ; -1：UIA 调用失败，重试
     }
     if sawDoc
         return false               ; 重试后仍是 Document → 真的网页正文
@@ -1564,6 +1574,11 @@ KillWorkBuddyProcesses() {
         if !ProcessExist("WorkBuddyAI-app.exe")
             break
     }
+    ; ★ 兜底：crashpad-handler（命令行带 --type=crashpad-handler，映像名也是
+    ;   WorkBuddyAI-app.exe）是主进程的子进程，但主进程被杀后 /T 有时带不走它，
+    ;   会残留一个 crashpad-handler 让托盘图标还在。再按名字扫一遍（不带 /T）。
+    if ProcessExist("WorkBuddyAI-app.exe")
+        try RunWait(A_ComSpec ' /c taskkill /F /IM WorkBuddyAI-app.exe >nul 2>&1', , 'Hide')
 }
 
 ; ============================================================
@@ -2775,6 +2790,7 @@ SmartClose() {
     processName := WinGetProcessName("A")
     winClass := WinGetClass("A")
     currentTitle := WinGetTitle("A")
+    write("SmartClose: proc=" processName " class=" winClass " title=" currentTitle)
 
     browserProcesses := ["chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"]
     for browser in browserProcesses {
