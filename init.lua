@@ -4,7 +4,7 @@
 -- 仓库副本：config/init.lua
 --
 -- Hammerspoon 主配置。目前管四件事：
---   1. 单按 Shift     → 切换 macOS 输入法（中 / 英）
+--   1. 单按左 Command → 切换 macOS 输入法（中 / 英）
 --   2. 单按 Ctrl      → 发 Esc
 --   3. 切到指定 App   → 自动回英文输入法（见 AUTO_EN_APPS）
 --   4. 切完补焦点抖动 → 让 iTerm2 / Chrome 重新读输入上下文
@@ -16,12 +16,15 @@
 -- （Karabiner 里原来那条 left_command → ctrl+shift+z 已经删掉，
 --   现在只有一个地方管这件事，不再有双触发和配置分散的问题）。
 --
--- ---- 为什么 Shift 的判定要严 ----
---   Shift 是打字时最忙的修饰键，除了「按下别的键」之外，还有两类
---   不产生 keyDown 的用法会误触发：
---     · Shift + 鼠标点击（框选、Shift+点链接、Shift+拖拽）
---     · Shift + 滚轮（横向滚动）
---   所以 eventtap 里额外监听了鼠标事件，见 handle()。
+-- ---- 为什么左 Command 的判定要严 ----
+--   Command 是 macOS 最常用的修饰键（Cmd+C/V/X/Z/Tab/Space…），
+--   只要按住期间夹带任何按键或鼠标动作，就绝不能切输入法，
+--   否则每次复制粘贴都会误切。
+--   两种到达形式都要认：
+--     · 键盘直连 Mac 蓝牙：物理左 Command，keycode=55
+--     · 键盘连 Win10 经 Deskflow 转发：映射成 Command，keycode=0
+--   物理键按下时常跟一个 kc=0 的余波，用 physicalUntil 时间窗挡掉，
+--   否则会被误当成第二次按下。鼠标事件（Cmd+点击）也单独拦。
 --
 -- ---- 单按 Ctrl → Esc 为什么要延迟 30ms ----
 --   Windows 那边 WindowManager.ahk 也实现了同一个功能（本机键盘要用）。
@@ -97,7 +100,7 @@ end
 -- 开机时先从系统已启用的输入源列表里直接确定中文输入源。
 -- 不能只靠 discoverZH 的异步轮转：开机初期 System Events 响应慢，
 -- 轮转可能卡住（discovering 永远为 true），ZH 就一直是 nil，
--- 而 fire() 遇到 nil 会放弃切换 —— 表现就是按 Shift 完全没反应。
+-- 而 fire() 遇到 nil 会直接 fail-fast —— 表现就是按左 Command 会弹警告并停用。
 local function detectZHFromPlist()
   local out = hs.execute("defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null")
   if not out then zhdiag("detect-plist-read-fail"); return nil end
@@ -241,30 +244,26 @@ local function refreshFrontApp()
   end)
 end
 
--- ---------- 单按 Shift 判定 ----------
--- 触发键只有 Shift（左右都算）。不再区分「Mac 键盘的 Shift」还是
--- 「Synergy 转发过来的 Shift」——同一个键、同一个语义，没有区分的必要。
---
--- 唯一保留的是 `or kc == 0`：Synergy 转发修饰键时 keycode 是 0
--- （当初用 Command 实测出来的）。那只是兼容「到达形式」，不是在判断来源。
---
--- 为什么不再有「Synergy Win 键」那条：
---   物理键盘按 Command 会跟着来一个 kc=0 的余波，而「kc=0 + cmd flag」
---   正是 Synergy Win 键的特征。留着那条的话，按左 Command 依然会切输入法，
---   与「改用 Shift」矛盾；要靠 physicalUntil 时间窗才能挡住，而那个时间窗
---   又必须监听 kc=55 去维护——绕一圈就回到了「区分来源」。
---   删掉之后两个问题一起消失。
+-- ---------- 单按左 Command 判定 ----------
+-- 两种到达形式都要认（都是「左 Command」这一个语义）：
+--   · 键盘直连 Mac 蓝牙：物理左 Command，keycode=55
+--   · 键盘连 Win10 经 Deskflow 转发：映射成 Command，keycode=0
+-- 右 Command（kc=54）被 Karabiner 挪成 f18，不归本脚本管。
 --
 -- 「单按」的三道拦截：
 --   1. 按下任何真正的键（字母 / 数字 / 符号 / 方向键）→ solo = false
---   2. 按着 Shift 又按了别的修饰键（Cmd / Opt / Ctrl）→ solo = false
---   3. Shift + 鼠标点击 / 滚轮 → solo = false（这类操作不产生 keyDown，必须单独拦）
+--   2. 按着 Command 又按了别的修饰键（Shift / Opt / Ctrl）→ solo = false
+--   3. Command + 鼠标点击 / 滚轮 → solo = false（这类操作不产生 keyDown，必须单独拦）
 --
--- ★ 坑：keycode 0 在 keyDown / keyUp 里是字母 A（kVK_ANSI_A = 0），
---   不是「Synergy 的修饰键」。所以 kc==0 的兼容**只能**写在 flagsChanged 分支里，
---   绝不能进这张键盘事件判定表——否则 Shift+A（打大写 A）会被当成
---   「按着 Shift 又按了个特殊键」，solo 清不掉，松开就切了输入法。
-local SHIFT_KC = { [56] = true, [60] = true }   -- 左 / 右 Shift
+-- ★ 坑 1：keycode 0 在 keyDown / keyUp 里是字母 A（kVK_ANSI_A = 0），
+--   所以 kc==0 的兼容**只能**写在 flagsChanged 分支里，绝不能进 keyDown 判定表
+--   ——否则 Cmd+A（全选）会把 kc=0 当成「Command 自己」，solo 清不掉，松开就误切。
+-- ★ 坑 2：物理左 Command 按下时会跟一个 kc=0 的余波，
+--   用 physicalUntil 时间窗挡掉，否则会被当成 Deskflow 的第二次按下。
+local LEFT_CMD_KC   = 55                 -- 物理左 Command
+local RIGHT_CMD_KC  = 54                 -- 物理右 Command（Karabiner → f18，不归本脚本）
+local CMD_SELF_KC   = { [55] = true }    -- keyDown/keyUp 里 Command 自己（不含 0！）
+local physicalUntil = 0                  -- 物理键余波屏蔽截止时间
 
 -- ---------- 单按 Ctrl → Esc ----------
 -- 语义与 Windows 上 WindowManager.ahk 里的一致：单按补 Esc；期间按过任何键、
@@ -324,7 +323,7 @@ local SWITCH_DELAY = 0
 local function armPress()
   pressed, solo = true, true
   -- 兜底：万一收不到「松开」事件，3 秒后自动复位。
-  -- 顺带的好处：按住 Shift 超过 3 秒（显然不是在「点一下」）不会触发切换。
+  -- 顺带的好处：按住 Command 超过 3 秒（显然不是在「点一下」）不会触发切换。
   hs.timer.doAfter(3, function()
     if pressed then pressed, solo = false, false end
   end)
@@ -336,7 +335,7 @@ local function fire()
     if not ZH then
       -- 中文输入源不可用：绝不静默假切换，直接 fail-fast（警告 + 全停用）
       klog("FIRE-NOZH fail-fast")
-      hs.zhFailFast("按 Shift 时中文输入法识别失败(ZH=nil)")
+      hs.zhFailFast("按左 Command 时中文输入法识别失败(ZH=nil)")
       return
     end
 
@@ -379,7 +378,7 @@ local function handle(e)
   local kc = e:getKeyCode()
   local f  = e:getFlags()
 
-  -- Shift + 鼠标：框选、Shift+点链接、Shift+拖拽、横向滚动，都不是单按
+  -- Command + 鼠标点击 / 滚轮：都不是单按（Cmd+点链接等）
   if t == T.leftMouseDown or t == T.rightMouseDown
      or t == T.otherMouseDown or t == T.scrollWheel then
     if pressed then solo = false end
@@ -388,7 +387,7 @@ local function handle(e)
   end
 
   if t == T.flagsChanged then
-    -- ★ Ctrl 单按 = Esc。和下面 Shift 的逻辑各用一套状态，互不干扰。
+    -- ★ Ctrl 单按 = Esc。和下面 Command 的逻辑各用一套状态，互不干扰。
     if f.ctrl and not ctrlPressed then
       klog("CTRL-DOWN kc=" .. tostring(kc))
       -- Ctrl 刚按下；同时按着别的修饰键就是组合键，不算轻敲
@@ -401,20 +400,36 @@ local function handle(e)
       ctrlRelease()
     end
 
-    if f.shift then
-      klog("SHIFT-DOWN kc=" .. tostring(kc))
-      -- kc=0 也认：Synergy 转发修饰键时用的是 keycode 0
-      if (SHIFT_KC[kc] or kc == 0) and not (f.cmd or f.alt or f.ctrl) then
+    if f.cmd then
+      -- f.cmd 为真：可能是左/右 Command 按下，或组合键里的 cmd 位
+      if kc == LEFT_CMD_KC then
+        -- 物理左 Command：接管；记时间窗挡随后可能的 kc=0 余波
+        klog("CMD-DOWN physical kc=" .. tostring(kc))
+        physicalUntil = hs.timer.secondsSinceEpoch() + 0.3
         if not pressed then armPress() end
+      elseif kc == RIGHT_CMD_KC then
+        -- 右 Command 不归本脚本，但记时间窗，免得它的余波被当成 Deskflow
+        physicalUntil = hs.timer.secondsSinceEpoch() + 0.3
+        if pressed then solo = false end
+      elseif kc == 0 then
+        -- Deskflow 转发的 Command（Win 键映射而来）
+        if hs.timer.secondsSinceEpoch() < physicalUntil then
+          klog("CMD-DOWN kc=0 ignored (physical echo)")
+        elseif not pressed then
+          klog("CMD-DOWN forwarded kc=" .. tostring(kc))
+          armPress()
+        else
+          if pressed then solo = false end
+        end
       else
-        -- 按着 Shift 又按了别的修饰键 → 组合键，不是单按
+        -- 还按着别的修饰键（Shift/Opt/Ctrl）→ 组合键，不是单按
         if pressed then solo = false end
       end
     else
       if pressed then
-        klog("SHIFT-UP kc=" .. tostring(kc))
+        klog("CMD-UP kc=" .. tostring(kc))
         -- 松开时还按着别的修饰键 → 组合键，不是单按
-        if f.cmd or f.alt or f.ctrl then solo = false end
+        if f.shift or f.alt or f.ctrl then solo = false end
         release()
       end
     end
@@ -422,9 +437,8 @@ local function handle(e)
   end
 
   if t == T.keyUp then
-    -- kc=0 只有在「Shift 已经不在了」的情况下才是 Synergy 的修饰键松开；
-    -- 否则它是字母 A 的 keyUp（A 的 keycode 就是 0），绝不能当成松开。
-    if pressed and (SHIFT_KC[kc] or (kc == 0 and not f.shift)) then release() end
+    -- 物理 Command 的 keyUp 兜底（kc=55）；kc=0 是字母 A 的 keyUp，绝不当成松开。
+    if pressed and CMD_SELF_KC[kc] then release() end
     return false
   end
 
@@ -458,8 +472,8 @@ local function handle(e)
       return true
     end
     -- 按下任何「真正的」按键，说明不是单按。
-    -- 注意这里用 SHIFT_KC 而不是任何含 0 的表：kc=0 是字母 A。
-    if not SHIFT_KC[kc] and pressed then
+    -- 注意这里用 CMD_SELF_KC（不含 0）：kc=0 是字母 A，不能当成 Command 自己。
+    if not CMD_SELF_KC[kc] and pressed then
       solo = false
     end
     if not CTRL_KC[kc] and ctrlPressed then
@@ -514,7 +528,7 @@ function hs.zhFailFast(reason)
   hs.zhBroken = true
   klog("FATAL " .. tostring(reason) .. " - fail fast, disabling all")
   zhdiag("failfast", reason)
-  hs.alert.show("[Hammerspoon 错误] " .. tostring(reason) .. "\nShift 切换已停用,请 reload 或重启 Hammerspoon",
+  hs.alert.show("[Hammerspoon 错误] " .. tostring(reason) .. "\n左 Command 切换已停用,请 reload 或重启 Hammerspoon",
     hs.alert.defaultStyle, hs.screen.mainScreen(), 99999)
   if hs.imeTap then hs.imeTap:stop() end
   if hs.imeAppWatcher then hs.imeAppWatcher:stop() end
@@ -530,7 +544,7 @@ end)
 -- ---------- eventtap 启动兜底 ----------
 -- 开机 / 登录初期 Hammerspoon 自启时，TCC 辅助功能授权有时还没就绪，
 -- 第一次 hs.eventtap:start() 会失败（"Unable to create eventtap"），
--- 之后键监听就一直不存在，Shift 切换输入法没反应。
+-- 之后键监听就一直不存在，左 Command 切换输入法没反应。
 -- 对同一个 tap 重复 start 是安全的（已启用时不会重复注册），
 -- 授权到位后就能自动恢复，不用手动重启 Hammerspoon。
 hs.imeStartRetries = {}
