@@ -3,11 +3,12 @@
 -- 放在 Mac 上：~/.hammerspoon/init.lua
 -- 仓库副本：config/init.lua
 --
--- Hammerspoon 主配置。目前管四件事：
+-- Hammerspoon 主配置。目前管五件事：
 --   1. 单按左 Command → 切换 macOS 输入法（中 / 英）
---   2. 单按 Ctrl      → 发 Esc
---   3. 切到指定 App   → 自动回英文输入法（见 AUTO_EN_APPS）
---   4. 切完补焦点抖动 → 让 iTerm2 / Chrome 重新读输入上下文
+--   2. 单按右 Command → 发 Esc（物理直连；Karabiner 的 f18 映射已禁用）
+--   3. 单按 Ctrl      → 发 Esc
+--   4. 切到指定 App   → 自动回英文输入法（见 AUTO_EN_APPS）
+--   5. 切完补焦点抖动 → 让 iTerm2 / Chrome 重新读输入上下文
 -- 自愈机制：启动时识别中文输入源（discoverZH + 重试）；eventtap 启动兜底（重复 start）。
 -- fail-fast：任何地方发现 ZH 为 nil（启动重试后 / 运行中切换时），屏幕持续警告并停用整个脚本；
 -- 绝不静默假切换（已移除 fallback pressSwitch），要么真切换，要么显式报错。
@@ -261,7 +262,7 @@ end
 -- ★ 坑 2：物理左 Command 按下时会跟一个 kc=0 的余波，
 --   用 physicalUntil 时间窗挡掉，否则会被当成 Deskflow 的第二次按下。
 local LEFT_CMD_KC   = 55                 -- 物理左 Command
-local RIGHT_CMD_KC  = 54                 -- 物理右 Command（Karabiner → f18，不归本脚本）
+local RIGHT_CMD_KC  = 54                 -- 物理右 Command（单按 → Esc；Karabiner f18 映射已禁用）
 local CMD_SELF_KC   = { [55] = true }    -- keyDown/keyUp 里 Command 自己（不含 0！）
 local physicalUntil = 0                  -- 物理键余波屏蔽截止时间
 
@@ -305,6 +306,41 @@ local function ctrlRelease()
         escPending = false
         klog("ESC-SEND")
         -- 53 = escape。此时 Ctrl 已经松开，显式给空修饰表，发出去是纯 Esc。
+        hs.eventtap.event.newKeyEvent({}, 53, true):post()
+        hs.eventtap.event.newKeyEvent({}, 53, false):post()
+      end
+    end)
+  end
+end
+
+-- ---------- 单按右 Command → Esc（物理直连） ----------
+-- Karabiner 的 right_command→f18 已禁用，物理右 Command 现在是 kc=54 的 flagsChanged。
+-- 语义与 Ctrl→Esc 一致：单按补 Esc；期间按过任何键、点过鼠标、滚过滚轮、或还按着别的修饰键，都不补。
+-- 和 Ctrl→Esc 共用 escPending 去重：Deskflow 场景 Windows AHK 也会发 Esc，谁先到算谁的。
+local RCMD_TAP_MAX = 0.5
+local rcmdPressed  = false
+local rcmdSolo     = false
+local rcmdDownAt   = 0
+
+local function rcmdArm()
+  rcmdPressed, rcmdSolo = true, true
+  rcmdDownAt = hs.timer.secondsSinceEpoch()
+  hs.timer.doAfter(3, function()
+    if rcmdPressed then rcmdPressed, rcmdSolo = false, false end
+  end)
+end
+
+local function rcmdRelease()
+  local wasSolo = rcmdSolo
+  local dt = hs.timer.secondsSinceEpoch() - rcmdDownAt
+  klog("RCMD-RELEASE solo=" .. tostring(wasSolo) .. " dt=" .. tostring(dt))
+  rcmdPressed, rcmdSolo = false, false
+  if wasSolo and dt <= RCMD_TAP_MAX then
+    escPending = true
+    hs.timer.doAfter(0.03, function()
+      if escPending then
+        escPending = false
+        klog("ESC-SEND (rcmd)")
         hs.eventtap.event.newKeyEvent({}, 53, true):post()
         hs.eventtap.event.newKeyEvent({}, 53, false):post()
       end
@@ -383,6 +419,7 @@ local function handle(e)
      or t == T.otherMouseDown or t == T.scrollWheel then
     if pressed then solo = false end
     if ctrlPressed then ctrlSolo = false end
+    if rcmdPressed then rcmdSolo = false end
     return false
   end
 
@@ -408,8 +445,14 @@ local function handle(e)
         physicalUntil = hs.timer.secondsSinceEpoch() + 0.3
         if not pressed then armPress() end
       elseif kc == RIGHT_CMD_KC then
-        -- 右 Command 不归本脚本，但记时间窗，免得它的余波被当成 Deskflow
+        -- 物理右 Command：单按 → Esc。记时间窗挡 kc=0 余波。
+        klog("RCMD-DOWN kc=" .. tostring(kc))
         physicalUntil = hs.timer.secondsSinceEpoch() + 0.3
+        if not (f.shift or f.alt or f.ctrl) then
+          if not rcmdPressed then rcmdArm() end
+        else
+          if rcmdPressed then rcmdSolo = false end
+        end
         if pressed then solo = false end
       elseif kc == 0 then
         -- Deskflow 转发的 Command（Win 键映射而来）
@@ -422,8 +465,13 @@ local function handle(e)
           if pressed then solo = false end
         end
       else
-        -- 还按着别的修饰键（Shift/Opt/Ctrl）→ 组合键，不是单按
-        if pressed then solo = false end
+        -- ★ Deskflow 转发的左 Win（→ Mac 左 Command）轻敲时，Windows AHK 会补发
+        --   一个 LShift 轻敲（给 Windows 本机切输入法用），经 Deskflow 到 Mac 后是
+        --   kc=56/60 的 Shift flagsChanged。它不是用户主动按的组合键，不能清掉
+        --   左 Command 的单按判定。真正的组合键（Cmd+Shift+字母）会在 keyDown
+        --   分支清 solo，这里放过纯 Shift 变化不影响它们。
+        local shiftOnly = (kc == 56 or kc == 60) and not f.alt and not f.ctrl
+        if pressed and not shiftOnly then solo = false end
       end
     else
       if pressed then
@@ -431,6 +479,11 @@ local function handle(e)
         -- 松开时还按着别的修饰键 → 组合键，不是单按
         if f.shift or f.alt or f.ctrl then solo = false end
         release()
+      end
+      if rcmdPressed then
+        klog("RCMD-UP kc=" .. tostring(kc))
+        if f.shift or f.alt or f.ctrl then rcmdSolo = false end
+        rcmdRelease()
       end
     end
     return false
@@ -463,6 +516,27 @@ local function handle(e)
     if kc >= 100 and kc <= 150 then
       klog("FKEY kc=" .. tostring(kc) .. " cmd=" .. tostring(f.cmd) .. " alt=" .. tostring(f.alt) .. " ctrl=" .. tostring(f.ctrl) .. " shift=" .. tostring(f.shift))
     end
+    -- ★★ 大坑：按右 Win / 右 Command 时，isHUD(/Applications/isHUD.app) 会注入一个
+    --   Cmd+Option+空格(kc=49, cmd=true alt=true)。isHUD v0.7 默认设「用右侧 Command 键
+    --   选择输入源」，它监听到右 Command 就自己发 Option+Command+空格切输入法并显示 HUD。
+    --   但 Option+Command+空格 恰好也是 Spotlight 快捷键 → 聚焦搜索弹出 → 随后到达的
+    --   Esc 被 Spotlight 消费、送不到 vim（表现为「右 Win 当 Esc 退不出 insert」）。
+    --   排查方式：用 eventSourceUnixProcessID 读该空格的注入进程，锁定是 isHUD 而非
+    --   Deskflow/AHK/输入法快捷键/KM/Karabiner。根治：isHUD 偏好设置里把选择输入源的键
+    --   从「右 Command」改成「右 Option」（用户已改）。此处拦截作为保险保留——
+    --   右 Command 按下后 0.5s 内收到带 cmd 的空格即吃掉，防 Spotlight 误触发。
+    --   注意：左 Command 不 arm rcmdPressed，正常 Cmd+Space 开 Spotlight 不受影响。
+    if kc == 49 and f.cmd and rcmdPressed and (hs.timer.secondsSinceEpoch() - rcmdDownAt) < 0.5 then
+      return true
+    end
+    -- ★ Deskflow 转发的 F13(kc=105, cmd=true) 来自 Windows AHK 右 Win 轻敲，
+    --   只用于抑制 Windows 开始菜单；到 Mac 后多余，吃掉，避免终端里翻译成
+    --   ESC 开头的序列干扰 vim。同时清 rcmdSolo 防止 Mac 侧再补 Esc 双发。
+    --   （注：右 Win 的真凶是上面的 isHUD 空格，不是 F13；F13 这处只是顺带兜底。）
+    if kc == 105 then
+      if rcmdPressed then rcmdSolo = false end
+      return true
+    end
     local VOLKEY = { [109] = "MUTE", [103] = "SOUND_DOWN", [111] = "SOUND_UP" }
     local volkey = VOLKEY[kc]
     if volkey and not (f.cmd or f.alt or f.ctrl) then
@@ -478,6 +552,9 @@ local function handle(e)
     end
     if not CTRL_KC[kc] and ctrlPressed then
       ctrlSolo = false
+    end
+    if kc ~= RIGHT_CMD_KC and rcmdPressed then
+      rcmdSolo = false
     end
     return false
   end
