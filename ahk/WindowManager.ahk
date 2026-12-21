@@ -513,18 +513,21 @@ $*LWin Up::{
 
 
 ; ============================================================
-; 右Win 轻敲 = 呼出 Listary 搜索框（Listary 自己录不了"单按一个修饰键"，所以由这里代按它的热键）
+; 右Win 轻敲 = 发 Esc（2026-12-21 改，原为呼出 Listary）
 ;   · 物理 RWin 按下/松开都拦下来，自己补发 RWin down/up
 ;   · 纯轻敲（没按别的键、≤HOLD_TAP_LIMIT ms）：
-;       先补一次 Ctrl 轻敲（让系统认为按过别的键 -> 松手不弹开始菜单），
-;       再补 RWin 松开，然后发 Listary 热键 LISTARY_HOTKEY
-;       ★ 热键必须在 RWin 松开之后再发：RWin 还按着时系统会把 Ctrl+Alt+L 当成 Win+Ctrl+Alt+L，
-;         RegisterHotKey 匹配不上（实测按住 RWin 期间 Ctrl+Alt+F12 收不到 WM_HOTKEY）
+;       先补一次 F13 轻敲（让系统认为按过别的键 -> 松手不弹开始菜单），
+;       再补 RWin 松开，然后发 Esc
+;       ★ 抑制开始菜单绝不能用修饰键：
+;         · Shift 轻敲 = 本机微软拼音/五笔的「中英文切换」（见 switchState() 和左 Win 逻辑），
+;           用了会导致每按一次右 Win 就切一次输入法。
+;         · Ctrl 轻敲 = 本机「单按 Ctrl→Esc」（$~*LCtrl），且经 Deskflow 到 Mac 还会触发
+;           Mac 侧的单按 Ctrl→Esc，双重 Esc（vim 响铃）。
+;         F13 是无绑定功能键，只用来打断开始菜单，不切输入法、不触发 Esc。
+;       ★ 原来这里补 Ctrl 轻敲 + 发 Listary 热键（Ctrl+Alt+L）。
+;         现在不再呼出 Listary —— Listary 搜索框改用别的入口（如双击 Ctrl）。
 ;   · 组合键（RWin+E 等）/ 长按 / 开始菜单开着：只补发 RWin 松开，照普通 Win 键
-;   ★ Listary 那边：「选项 -> 热键 -> 显示 Listary」要设成 Ctrl+Alt+L（和下面 LISTARY_HOTKEY 一致）
 ; ============================================================
-
-LISTARY_HOTKEY := "{Blind}^!l"    ; 发给 Listary 的热键：^=Ctrl  !=Alt  l=L
 
 g_rwinDownTick := 0
 g_rwinStartOpenAtDown := false
@@ -544,7 +547,7 @@ $*RWin::{
 }
 
 $*RWin Up::{
-    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, HOLD_TAP_LIMIT, LISTARY_HOTKEY
+    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, HOLD_TAP_LIMIT
     if (g_rwinInjecting)
         return
     if (!g_rwinHeld)
@@ -558,14 +561,15 @@ $*RWin Up::{
         g_rwinInjecting := false
         return
     }
-    ; 纯轻敲：Ctrl 轻敲（抑制开始菜单）-> RWin 松开 -> Listary 热键
-    SendInput "{Blind}{LCtrl down}"
-    Sleep 30
-    SendInput "{Blind}{LCtrl up}"
-    Sleep 30
+    ; 纯轻敲：F13 轻敲（抑制开始菜单）-> RWin 松开 -> Esc
+    ; 不用 Shift（= 切输入法）/ Ctrl（= 单按 Esc + 经 Deskflow 双发），F13 无绑定。
+    SendInput "{Blind}{F13 down}"
+    Sleep 40
+    SendInput "{Blind}{F13 up}"
+    Sleep 40
     SendInput "{Blind}{RWin up}"
     Sleep 40
-    SendInput LISTARY_HOTKEY
+    SendInput "{Esc}"
     g_rwinInjecting := false
 }
 
