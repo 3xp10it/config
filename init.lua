@@ -5,7 +5,7 @@
 --
 -- Hammerspoon 主配置。目前管五件事：
 --   1. 单按左 Command → 切换 macOS 输入法（中 / 英）
---   2. 单按右 Command → 发 Esc（物理直连；Karabiner 的 f18 映射已禁用）
+--   2. 单按右 Command → 发 Esc（物理直连；Karabiner 的 f18 改由右 Option 触发）
 --   3. 单按 Ctrl      → 发 Esc
 --   4. 切到指定 App   → 自动回英文输入法（见 AUTO_EN_APPS）
 --   5. 切完补焦点抖动 → 让 iTerm2 / Chrome 重新读输入上下文
@@ -249,7 +249,7 @@ end
 -- 两种到达形式都要认（都是「左 Command」这一个语义）：
 --   · 键盘直连 Mac 蓝牙：物理左 Command，keycode=55
 --   · 键盘连 Win10 经 Deskflow 转发：映射成 Command，keycode=0
--- 右 Command（kc=54）被 Karabiner 挪成 f18，不归本脚本管。
+-- 右 Command（kc=54）单按发 Esc，归本脚本管（Karabiner 的 f18 改由右 Option 触发）。
 --
 -- 「单按」的三道拦截：
 --   1. 按下任何真正的键（字母 / 数字 / 符号 / 方向键）→ solo = false
@@ -262,7 +262,7 @@ end
 -- ★ 坑 2：物理左 Command 按下时会跟一个 kc=0 的余波，
 --   用 physicalUntil 时间窗挡掉，否则会被当成 Deskflow 的第二次按下。
 local LEFT_CMD_KC   = 55                 -- 物理左 Command
-local RIGHT_CMD_KC  = 54                 -- 物理右 Command（单按 → Esc；Karabiner f18 映射已禁用）
+local RIGHT_CMD_KC  = 54                 -- 物理右 Command（单按 → Esc；Karabiner f18 改由右 Option 触发）
 local CMD_SELF_KC   = { [55] = true }    -- keyDown/keyUp 里 Command 自己（不含 0！）
 local physicalUntil = 0                  -- 物理键余波屏蔽截止时间
 
@@ -314,7 +314,7 @@ local function ctrlRelease()
 end
 
 -- ---------- 单按右 Command → Esc（物理直连） ----------
--- Karabiner 的 right_command→f18 已禁用，物理右 Command 现在是 kc=54 的 flagsChanged。
+-- Karabiner 的 f18 已从 right_command 换成 right_option 触发，物理右 Command 现在是 kc=54 的 flagsChanged。
 -- 语义与 Ctrl→Esc 一致：单按补 Esc；期间按过任何键、点过鼠标、滚过滚轮、或还按着别的修饰键，都不补。
 -- 和 Ctrl→Esc 共用 escPending 去重：Deskflow 场景 Windows AHK 也会发 Esc，谁先到算谁的。
 local RCMD_TAP_MAX = 0.5
