@@ -53,6 +53,23 @@ win_ctrl_w_should_close_ths_fenxi_window := "0"
 g_alertRowDone := 0
 g_alertRowTick := 0
 
+; ---------- 同花顺主窗口置顶溯源（TopWatch）----------
+; 目的：查清是谁把 hexin.exe 主窗口（标题以「同花顺(」开头、可见的 Afx 窗口）设成置顶的。
+; 做法：① 每 TM_WATCH_MS 轮询一次主窗口的 WS_EX_TOPMOST，发生 0→1 / 1→0 变化就把
+;          「当时前台窗口 + 鼠标下窗口 + 最近窗口事件 + 脚本自己最近的置顶调用」写进日志；
+;       ② 脚本自己的两个通用置顶入口（CarefullySetTopMost / #q set_current_window_to_top）
+;          都会先调 TM_MarkSelf，归因时能直接区分「脚本自己」还是「外部」；
+;       ③ EventMessageHandler 收到的 ACTIVATED / SHOW 事件进环形缓冲 TM_EVENTS，
+;          状态一变就能看到它前一刻是哪个窗口被激活/显示（同花顺自己的弹窗、菜单等）。
+TM_WATCH_MS := 100            ; 轮询间隔(ms)
+TM_HWND := 0                  ; 正在盯的同花顺主窗口句柄
+TM_LAST_TOP := ""             ; 上次采样到的 WS_EX_TOPMOST："1"/"0"/""(还没采过)
+TM_SELF_TICK := 0             ; 脚本自己最近一次调 WinSetAlwaysOnTop 的时刻
+TM_SELF_HWND := 0             ; 那次调用实际置顶的窗口句柄
+TM_SELF_SRC := ""             ; 那次调用的来源(函数名)
+TM_EVENTS := []               ; 最近窗口事件环形缓冲：{t, ts, ev}
+TM_EVENTS_MAX := 80
+
 ; ---------- 微信相关全局变量 ----------
 WeChatExePath := "C:\Program Files\Tencent\Weixin\Weixin.exe"
 WeChatMainClass := "Qt51514QWindowIcon"          ; 微信4.x 主窗口类名，版本升级后可能变化（下面有兜底逻辑）
@@ -239,6 +256,9 @@ CreateOverlays()
 ; 启动/重载标记，便于确认当前运行的是哪一版代码
 write("=== WindowManager 启动/重载 ===")
 
+; 同花顺主窗口置顶溯源：先采一次基线，然后每 TM_WATCH_MS 轮询
+TM_Start()
+
 ; ---------- 蓝牙守护：锁屏防误触飞行模式（WTS 事件驱动）----------
 ; 锁屏时检测到飞行模式被打开，自动把蓝牙开回来；解锁即停，零开销
 BTSessionInit()
@@ -418,6 +438,136 @@ $*LWin:: {
     RunAsync(switchToTHS, "ths")
 }
 #HotIf
+
+
+; ============================================================
+; 左Win 轻敲 = 切换中英文输入法（原 Startup\WinKeyIME.ahk 合并进来）
+;   原理：轻点一下左 Shift（对应 微软五笔/微软拼音 里勾选的「Shift」中/英文切换）
+;   · 物理 LWin 按下/松开都拦下来，由这里自己补发「Win 按下」
+;     -> Win+E / Win+R / Win+D 等组合键照常可用
+;   · 松开时若期间没按过别的键、且按住 ≤HOLD_TAP_LIMIT 毫秒（纯轻敲）：
+;     先补发一次 LShift 轻敲（切中英文；系统认为按过别的键 -> 不弹开始菜单），再补发 Win 松开
+;   · 按住期间按过别的键（组合键不看时长）/ 按住太久 / 开始菜单本来开着：
+;     只补发 Win 松开，按普通 Win 键处理（长按会弹开始菜单）
+;   · 注意：上面 #HotIf g_winFPending 里的 $*LWin 优先级更高（f→Win 补救），
+;     那条路径下按下不会走这里，松开时靠 g_lwinHeld==false 直接放空，不补发任何键
+; ============================================================
+
+HOLD_TAP_LIMIT := 150      ; 只按左Win且 ≤ 这个毫秒数算轻敲（切输入法）；> 算长按（弹开始菜单）
+g_lwinDownTick := 0
+g_startOpenAtDown := false
+g_lwinHeld := false        ; 物理左Win是否正按着（同时用于忽略按住期间的自动重复 down）
+g_lwinInjecting := false   ; 正在补发按键中（避免自己的注入再触发本热键）
+
+IsStartLikeWindow(h) {
+    buf := Buffer(512, 0)
+    DllCall("GetClassNameW", "Ptr", h, "Ptr", buf, "Int", 256)
+    if (StrGet(buf, "UTF-16") != "Windows.UI.Core.CoreWindow")
+        return false
+    buf2 := Buffer(1024, 0)
+    DllCall("GetWindowTextW", "Ptr", h, "Ptr", buf2, "Int", 512)
+    ttl := StrGet(buf2, "UTF-16")
+    return (ttl = "开始" || ttl = "搜索" || ttl = "Start" || ttl = "Search")
+}
+
+$*LWin::{
+    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting
+    ; g_lwinHeld：按住不放时系统会每 ~33ms 自动重复一次 down，
+    ; 必须忽略，否则会把 g_lwinDownTick 不停刷新，长按松手时被误判成轻敲
+    if (g_lwinInjecting || g_lwinHeld)
+        return
+    g_lwinHeld := true
+    g_lwinDownTick := A_TickCount
+    g_startOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+    g_lwinInjecting := true
+    SendInput "{Blind}{LWin down}"
+    g_lwinInjecting := false
+}
+
+$*LWin Up::{
+    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, HOLD_TAP_LIMIT
+    if (g_lwinInjecting)
+        return
+    ; 按下不是这里处理的（如被 #HotIf g_winFPending 的 $*LWin 吞了）：什么都不补发
+    if (!g_lwinHeld)
+        return
+    g_lwinHeld := false
+    heldMs := A_TickCount - g_lwinDownTick
+    g_lwinInjecting := true
+    ; 组合键 / 长按 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
+    if (g_startOpenAtDown || A_PriorKey != "LWin" || heldMs > HOLD_TAP_LIMIT) {
+        SendInput "{Blind}{LWin up}"
+        g_lwinInjecting := false
+        return
+    }
+    ; 纯轻敲：Shift 按下 -> 等40ms -> Shift 松开 -> 等40ms -> Win 松开
+    ; 必须带 {Blind}：否则 AHK 会先把「逻辑上还按着的 Win」松开再按 Shift，反而触发开始菜单
+    ; 中间留间隔：给系统时间把这次 Shift 记成「按过别的键」，Win 松开时才不会弹开始菜单
+    SendInput "{Blind}{LShift down}"
+    Sleep 40
+    SendInput "{Blind}{LShift up}"
+    Sleep 40
+    SendInput "{Blind}{LWin up}"
+    g_lwinInjecting := false
+}
+
+
+; ============================================================
+; 右Win 轻敲 = 呼出 Listary 搜索框（Listary 自己录不了"单按一个修饰键"，所以由这里代按它的热键）
+;   · 物理 RWin 按下/松开都拦下来，自己补发 RWin down/up
+;   · 纯轻敲（没按别的键、≤HOLD_TAP_LIMIT ms）：
+;       先补一次 Ctrl 轻敲（让系统认为按过别的键 -> 松手不弹开始菜单），
+;       再补 RWin 松开，然后发 Listary 热键 LISTARY_HOTKEY
+;       ★ 热键必须在 RWin 松开之后再发：RWin 还按着时系统会把 Ctrl+Alt+L 当成 Win+Ctrl+Alt+L，
+;         RegisterHotKey 匹配不上（实测按住 RWin 期间 Ctrl+Alt+F12 收不到 WM_HOTKEY）
+;   · 组合键（RWin+E 等）/ 长按 / 开始菜单开着：只补发 RWin 松开，照普通 Win 键
+;   ★ Listary 那边：「选项 -> 热键 -> 显示 Listary」要设成 Ctrl+Alt+L（和下面 LISTARY_HOTKEY 一致）
+; ============================================================
+
+LISTARY_HOTKEY := "{Blind}^!l"    ; 发给 Listary 的热键：^=Ctrl  !=Alt  l=L
+
+g_rwinDownTick := 0
+g_rwinStartOpenAtDown := false
+g_rwinHeld := false
+g_rwinInjecting := false
+
+$*RWin::{
+    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting
+    if (g_rwinInjecting || g_rwinHeld)
+        return
+    g_rwinHeld := true
+    g_rwinDownTick := A_TickCount
+    g_rwinStartOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+    g_rwinInjecting := true
+    SendInput "{Blind}{RWin down}"
+    g_rwinInjecting := false
+}
+
+$*RWin Up::{
+    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, HOLD_TAP_LIMIT, LISTARY_HOTKEY
+    if (g_rwinInjecting)
+        return
+    if (!g_rwinHeld)
+        return
+    g_rwinHeld := false
+    heldMs := A_TickCount - g_rwinDownTick
+    g_rwinInjecting := true
+    ; 组合键 / 长按 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
+    if (g_rwinStartOpenAtDown || A_PriorKey != "RWin" || heldMs > HOLD_TAP_LIMIT) {
+        SendInput "{Blind}{RWin up}"
+        g_rwinInjecting := false
+        return
+    }
+    ; 纯轻敲：Ctrl 轻敲（抑制开始菜单）-> RWin 松开 -> Listary 热键
+    SendInput "{Blind}{LCtrl down}"
+    Sleep 30
+    SendInput "{Blind}{LCtrl up}"
+    Sleep 30
+    SendInput "{Blind}{RWin up}"
+    Sleep 40
+    SendInput LISTARY_HOTKEY
+    g_rwinInjecting := false
+}
 
 
 #Esc:: {
@@ -2529,8 +2679,10 @@ set_current_window_to_top() {
         return
 
     title := WinGetTitle("ahk_id " hwnd)
-    if (SubStr(title, 1, 4)=="同花顺(")
+    if (SubStr(title, 1, 4)=="同花顺(") {
+        TM_Record("#q 跳过同花顺主窗口: " TM_Describe(hwnd))
         return
+    }
 
     curX := 0, curY := 0, curW := 0, curH := 0
     WinGetPos(&curX, &curY, &curW, &curH, "ahk_id " hwnd)
@@ -2538,6 +2690,7 @@ set_current_window_to_top() {
     ExStyle := WinGetExStyle("ahk_id " hwnd)
 
     if (isAtFixedPos && (ExStyle & 0x8)) {
+        TM_Record("#q 还原位置分支(注意:不取消置顶): " TM_Describe(hwnd))
         if (WindowPositionDict.Has(hwnd)) {
             orig := WindowPositionDict[hwnd]
             WinMove(orig.x, orig.y, orig.w, orig.h, "ahk_id " hwnd)
@@ -2549,6 +2702,7 @@ set_current_window_to_top() {
         WindowPositionDict[hwnd] := {x: origX, y: origY, w: origW, h: origH}
         WinRestore("ahk_id " hwnd)
         MoveWindowVisually(ok_x, ok_y, ok_w, ok_h, "ahk_id " hwnd)
+        TM_MarkSelf(hwnd, "#q set_current_window_to_top")
         WinSetAlwaysOnTop(true, "ahk_id " hwnd)
     }
 }
@@ -3163,10 +3317,13 @@ CarefullySetTopMost(hwnd, title, retry := 0) {
         procName := WinGetProcessName("ahk_id " hwnd)
         winClass := WinGetClass("ahk_id " hwnd)
     }
-    if (procName = "hexin.exe" && !HexinTopAllowed.Has(winClass))
+    if (procName = "hexin.exe" && !HexinTopAllowed.Has(winClass)) {
+        TM_Record("CarefullySetTopMost 跳过 hexin.exe [" winClass "] " title)
         return false
+    }
 
     try {
+        TM_MarkSelf(hwnd, "CarefullySetTopMost")
         WinSetAlwaysOnTop(1, "ahk_id " hwnd)
         return true
     } catch Error as e {
@@ -3239,6 +3396,155 @@ CheckAndRetryIme(hwnd, procName, retriesLeft) {
     HandleAutoIme(hwnd, procName, retriesLeft)
 }
 
+; ============================================================
+; 同花顺主窗口置顶溯源（TopWatch）
+;
+; 为什么要有这个：hexin.exe 主窗口会被置顶，但脚本自己的置顶入口
+; （CarefullySetTopMost / #q）都明确排除了它。要查清到底是谁置顶的，靠这里的监视：
+;   · TM_Tick 每 100ms 读一次主窗口的 WS_EX_TOPMOST，0→1 / 1→0 的瞬间把现场写进日志：
+;     当时前台窗口、鼠标下窗口、最近 20 条窗口事件、脚本自己最近一次置顶调用是否冲着它来。
+;   · 脚本自己的两个通用置顶入口会先调 TM_MarkSelf，归因时直接区分「脚本自己」/「外部」。
+;   · 日志在 d://WinHistory.log（每次启动/重载会被清空）。
+; ============================================================
+TM_Record(ev) {
+    global TM_EVENTS, TM_EVENTS_MAX
+    try {
+        TM_EVENTS.Push({t: A_TickCount, ts: FormatTime(, "HH:mm:ss.fff"), ev: ev})
+        if (TM_EVENTS.Length > TM_EVENTS_MAX)
+            TM_EVENTS.RemoveAt(1)
+    }
+}
+
+TM_MarkSelf(hwnd, src) {
+    global TM_SELF_TICK, TM_SELF_HWND, TM_SELF_SRC
+    TM_SELF_TICK := A_TickCount
+    TM_SELF_HWND := hwnd
+    TM_SELF_SRC := src
+    TM_Record("脚本置顶调用[" src "] -> " TM_Describe(hwnd))
+}
+
+TM_Describe(hwnd) {
+    if !hwnd
+        return "(空句柄)"
+    if !DllCall("IsWindow", "ptr", hwnd)
+        return Format("0x{:X}(窗口已销毁)", hwnd)
+    procName := "", winClass := "", winTitle := ""
+    try procName := WinGetProcessName("ahk_id " hwnd)
+    try winClass := WinGetClass("ahk_id " hwnd)
+    try winTitle := WinGetTitle("ahk_id " hwnd)
+    return Format("0x{:X}", hwnd) " " procName " [" winClass "] " winTitle
+}
+
+TM_FindMain() {
+    ; 同花顺主窗口：进程 hexin.exe、可见、标题以「同花顺(」开头
+    for h in WinGetList("ahk_exe hexin.exe") {
+        try {
+            if (SubStr(WinGetTitle("ahk_id " h), 1, 4) != "同花顺(")
+                continue
+            style := DllCall("GetWindowLongPtr", "ptr", h, "int", -16, "ptr")
+            if (style & WS_VISIBLE)
+                return h
+        }
+    }
+    return 0
+}
+
+TM_TopState(hwnd) {
+    exStyle := DllCall("GetWindowLongPtr", "ptr", hwnd, "int", -20, "ptr")
+    return (exStyle & 0x8) ? 1 : 0
+}
+
+TM_Start() {
+    global TM_WATCH_MS
+    TM_Tick()
+    SetTimer(TM_Tick, TM_WATCH_MS)
+}
+
+TM_Tick() {
+    global TM_HWND, TM_LAST_TOP, TM_SELF_TICK, TM_SELF_HWND, TM_SELF_SRC, TM_EVENTS
+
+    ; ---- 1) 定位/校验主窗口（缓存句柄，失效或标题不对就重找）----
+    hwnd := TM_HWND
+    if (hwnd && !DllCall("IsWindow", "ptr", hwnd))
+        hwnd := 0
+    if (hwnd) {
+        try {
+            if (SubStr(WinGetTitle("ahk_id " hwnd), 1, 4) != "同花顺(")
+                hwnd := 0
+        } catch {
+            hwnd := 0
+        }
+    }
+    if !hwnd {
+        hwnd := TM_FindMain()
+        if !hwnd
+            return
+        TM_HWND := hwnd
+        TM_LAST_TOP := ""
+        TM_Record("TopWatch 开始盯主窗口 " TM_Describe(hwnd))
+    }
+
+    ; ---- 2) 读 WS_EX_TOPMOST ----
+    top := TM_TopState(hwnd)
+
+    ; ---- 3) 第一次采样只记基线 ----
+    if (TM_LAST_TOP = "") {
+        TM_LAST_TOP := top
+        TM_Record("TopWatch 基线: 主窗口 " Format("0x{:X}", hwnd) " WS_EX_TOPMOST=" top)
+        write("[TopWatch] 开始监视同花顺主窗口 " Format("0x{:X}", hwnd)
+            . " (" hwnd ") 当前 WS_EX_TOPMOST=" top "（" (top ? "已置顶" : "未置顶") "）")
+        return
+    }
+    if (top = TM_LAST_TOP)
+        return
+
+    ; ---- 4) 状态变化：把现场整段写进日志 ----
+    old := TM_LAST_TOP
+    TM_LAST_TOP := top
+    ts := FormatTime(, "yyyy-MM-dd HH:mm:ss.fff")
+
+    if (top) {
+        write("★★★★★ [TopWatch] " ts "  同花顺主窗口被置顶了（非置顶→置顶）  hwnd=" Format("0x{:X}", hwnd) " (" hwnd ")")
+    } else {
+        write("---- [TopWatch] " ts "  同花顺主窗口被取消置顶（置顶→非置顶）  hwnd=" Format("0x{:X}", hwnd) " (" hwnd ")")
+    }
+
+    ; 归因：是不是脚本自己 WinSetAlwaysOnTop 置顶的
+    selfAge := A_TickCount - TM_SELF_TICK
+    if (TM_SELF_TICK && selfAge <= 1500 && TM_SELF_HWND = hwnd) {
+        write("  [归因] ★脚本自己置顶的：来源=" TM_SELF_SRC "，距今 " selfAge "ms")
+    } else if (TM_SELF_TICK && selfAge <= 1500) {
+        write("  [归因] 不是脚本直接对本窗口置顶：脚本最近一次置顶调用在 " selfAge "ms 前，来源=" TM_SELF_SRC
+            . "，目标=" Format("0x{:X}", TM_SELF_HWND) "（不是主窗口）")
+    } else {
+        write("  [归因] 不是脚本 WinSetAlwaysOnTop 直接调的（脚本最近一次置顶调用："
+            . (TM_SELF_TICK ? ("距今 " selfAge "ms，来源=" TM_SELF_SRC) : "本次运行还没有过") "）"
+            . " → 外部程序（大概率同花顺自己）或脚本未知路径")
+    }
+
+    ; 当时的前台窗口 / 鼠标下窗口
+    fg := DllCall("GetForegroundWindow", "ptr")
+    write("  [现场] 前台窗口: " TM_Describe(fg))
+    MouseGetPos(, , &mhwnd)
+    if (mhwnd) {
+        mroot := DllCall("GetAncestor", "ptr", mhwnd, "uint", 2, "ptr")
+        write("  [现场] 鼠标下窗口: " TM_Describe(mroot ? mroot : mhwnd))
+    }
+
+    ; 最近窗口事件（倒序，最多 20 条）
+    n := TM_EVENTS.Length
+    write("  [现场] 最近窗口事件(共 " n " 条，倒序取最近 20 条):")
+    i := n
+    cnt := 0
+    while (i >= 1 && cnt < 20) {
+        e := TM_EVENTS[i]
+        write("  [事件] [" e.ts "] " e.ev)
+        i -= 1
+        cnt += 1
+    }
+    write("  [现场] ── 置顶变化瞬间现场结束 ──")
+}
+
 WinEventProc(hWinEventHook, event, hwnd, idObject, idChild, dwEventThread, dwmsEventTime) {
     global msgWindow, WM_USER_EVENT
     ;if (hwnd = 0 || idObject != 0)
@@ -3284,6 +3590,7 @@ EventMessageHandler(wParam, lParam, msg, hwnd) {
         } catch {
             procName := ""
         }
+        TM_Record("ACTIVATED " Format("0x{:X}", hwndTarget) " " procName " [" class "] " title)
 
         ; 如果窗口信息为空，可能还在初始化，延迟置顶
         if (title=="" && class=="" && procName=="") {
@@ -3322,6 +3629,13 @@ EventMessageHandler(wParam, lParam, msg, hwnd) {
             procName := WinGetProcessName("ahk_id " hwndTarget)
         } catch {
             procName := ""
+        }
+
+        ; TopWatch：只记 hexin 自己的窗口和有标题的窗口，跳过 tooltip/IME 之类的高频噪声
+        if ((procName = "hexin.exe" || title != "")
+            && class != "tooltips_class32" && class != "IME"
+            && class != "MSCTFIME UI" && class != "CPPToolTip") {
+            TM_Record("SHOW " Format("0x{:X}", hwndTarget) " " procName " [" class "] " title)
         }
 
         if ActivateProcesses.Has(procName) {
