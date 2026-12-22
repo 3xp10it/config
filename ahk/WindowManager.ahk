@@ -100,11 +100,26 @@ right_ok_x := 2653
 log_Enabled := true
 log_FilePath := "d:\WinHistory.log"
 
-; ★ 每次启动/重载（含开机自启）都清空上一次的日志，保证看到的是本次运行的记录。
+; ★ 2026-12-22：启动/重载（含开机自启）时不再整个删日志，只保留「今天」的行，
+;   丢弃以前日期的记录（按行首 "[yyyy-MM-dd" 判断，格式由 write() 统一生成）。
+;   这样同一天内重载（改脚本/调试）不会冲掉当天已经抓到的现场，跨天自动清理。
 ;   日志文件都在这里统一处理，改路径只改上面的变量，不要在别处硬编码。
-;   想保留某一份的历史，就把对应的 FileDelete 注释掉 —— write() 里本来会写一行
-;   "=== WindowManager 启动/重载 ===" 作分隔，多次运行的记录也能区分开。
-try FileDelete(log_FilePath)
+try {
+    if FileExist(log_FilePath) {
+        todayTag := "[" FormatTime(, "yyyy-MM-dd")
+        raw := FileRead(log_FilePath, "UTF-8")
+        if (SubStr(raw, 1, 1) = Chr(0xFEFF))
+            raw := SubStr(raw, 2)
+        kept := ""
+        for line in StrSplit(raw, "`n", "`r") {
+            if (line != "" && SubStr(line, 1, StrLen(todayTag)) = todayTag)
+                kept .= line "`n"
+        }
+        f := FileOpen(log_FilePath, "w", "UTF-8-RAW")
+        f.Write(kept)
+        f.Close()
+    }
+}
 
 
 ; ---------- 同花顺置顶白名单 ----------
@@ -441,6 +456,22 @@ $*LWin:: {
 
 
 ; ============================================================
+; Win 键分工总览（2026-12-22 版，改 Win 相关热键前先看这里）
+;   左Win（物理 LWin）：
+;     · 单按（不搭配其他键，按多久都算） = 切换中英文输入法（补发 LShift 轻敲，不弹开始菜单）
+;     · 左Win + 其他键                   = 普通 Win 组合键照常（先补 F13 防松手弹开始菜单）
+;     · 左Win + D                        = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
+;     · 左Win + F                        = 切回同花顺 switchToTHS
+;                                          （裸 f 后 60ms 内再按左 Win 也补救触发，仅左 Win）
+;   右Win（物理 RWin）：
+;     · 单按                             = 发 Esc（F13 抑制菜单 → RWin up → Esc）；长按无功能
+;     · 右Win + 其他键                   = 原生 Win 组合键照常
+;     · 右Win + D                        = 原生 显示桌面/恢复（#d 只在 g_lwinHeld 时生效，不拦截）
+;   其他 #X 热键左右 Win 通用（AHK 的 # 不分左右）；开始菜单改为「单按左 Alt」弹出。
+; ============================================================
+
+
+; ============================================================
 ; 左Win 单按 = 切换中英文输入法（原 Startup\WinKeyIME.ahk 合并进来）
 ;   原理：轻点一下左 Shift（对应 微软五笔/微软拼音 里勾选的「Shift」中/英文切换）
 ;   · 物理 LWin 按下/松开都拦下来，由这里自己补发「Win 按下」
@@ -460,6 +491,7 @@ g_lwinDownTick := 0
 g_startOpenAtDown := false
 g_lwinHeld := false        ; 物理左Win是否正按着（同时用于忽略按住期间的自动重复 down）
 g_lwinInjecting := false   ; 正在补发按键中（避免自己的注入再触发本热键）
+g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary（弹出后松开不再补发任何键）
 
 IsStartLikeWindow(h) {
     buf := Buffer(512, 0)
@@ -473,12 +505,13 @@ IsStartLikeWindow(h) {
 }
 
 $*LWin::{
-    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting
+    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
     ; g_lwinHeld：按住不放时系统会每 ~33ms 自动重复一次 down，
     ; 必须忽略，否则重复 down 会重复补发
     if (g_lwinInjecting || g_lwinHeld)
         return
     g_lwinHeld := true
+    g_lwinListaryFired := false
     g_startOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     g_lwinInjecting := true
     SendInput "{Blind}{LWin down}"
@@ -486,17 +519,32 @@ $*LWin::{
 }
 
 $*LWin Up::{
-    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting
+    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
     if (g_lwinInjecting)
         return
     ; 按下不是这里处理的（如被 #HotIf g_winFPending 的 $*LWin 吞了）：什么都不补发
     if (!g_lwinHeld)
         return
     g_lwinHeld := false
+    ; 本次按住已通过 Win+D 弹出 Listary：热键里已松开 Win 且未按回，
+    ; 这里再补 {LWin up} 会造成一次完整 Win 点击 -> 弹开始菜单 + Listary 消失。什么都不补发。
+    if (g_lwinListaryFired) {
+        g_lwinListaryFired := false
+        return
+    }
     g_lwinInjecting := true
-    ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
+    ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，补发松开
     ; 2026-12-22：不再看时长，纯单按（没按别的键）无论按多久都走下面的切输入法分支
     if (g_startOpenAtDown || A_PriorKey != "LWin") {
+        ; ★ 2026-12-22：组合键松开也要先 F13 轻敲（和右 Win 单按分支同一招）。
+        ;   原来这里只补裸 LWin up：按下时注入的 LWin down + 这里补的 LWin up
+        ;   凑成一次完整 Win 点击 -> Win+F / Win+C 等组合键松开后开始菜单弹出来。
+        ;   F13 是无绑定功能键，让系统认为「期间按过别的键」，松开 Win 就不弹菜单，
+        ;   且组合键本身（按 Win 期间按下的那个键）已经生效，不受影响。
+        SendInput "{Blind}{F13 down}"
+        Sleep 40
+        SendInput "{Blind}{F13 up}"
+        Sleep 40
         SendInput "{Blind}{LWin up}"
         g_lwinInjecting := false
         return
@@ -514,33 +562,36 @@ $*LWin Up::{
 
 
 ; ============================================================
-; 右Win 单按 = 发 Esc（2026-12-21 改，原为呼出 Listary）
+; 右Win 单按 = 发 Esc（2026-12-21 改）
 ;   · 物理 RWin 按下/松开都拦下来，自己补发 RWin down/up
 ;   · 纯单按（没按别的键，不看时长）：
 ;       先补一次 F13 轻敲（让系统认为按过别的键 -> 松手不弹开始菜单），
 ;       再补 RWin 松开，然后发 Esc
-;       2026-12-22：删掉「长按 >150ms 弹开始菜单」，单按无论时长都发 Esc
 ;       ★ 抑制开始菜单绝不能用修饰键：
-;         · Shift 轻敲 = 本机微软拼音/五笔的「中英文切换」（见 switchState() 和左 Win 逻辑），
-;           用了会导致每按一次右 Win 就切一次输入法。
-;         · Ctrl 轻敲 = 本机「单按 Ctrl→Esc」（$~*LCtrl），且经 Deskflow 到 Mac 还会触发
-;           Mac 侧的单按 Ctrl→Esc，双重 Esc（vim 响铃）。
+;         · Shift 轻敲 = 本机微软拼音/五笔的「中英文切换」，用了每按右 Win 就切输入法。
+;         · Ctrl 轻敲 = 本机「单按 Ctrl→Esc」，经 Deskflow 到 Mac 还会双重 Esc。
 ;         F13 是无绑定功能键，只用来打断开始菜单，不切输入法、不触发 Esc。
-;       ★ 原来这里补 Ctrl 轻敲 + 发 Listary 热键（Ctrl+Alt+L）。
-;         现在不再呼出 Listary —— Listary 搜索框改用别的入口（如双击 Ctrl）。
+;   · 2026-12-22：删掉「长按 >150ms 弹 Listary」——Listary 改由「左 Win+D」呼出（见下方）。
+;     右 Win+D 不拦截，交给系统原生「显示桌面」。
 ;   · 组合键（RWin+E 等）/ 开始菜单开着：只补发 RWin 松开，照普通 Win 键
 ; ============================================================
+
+LISTARY_HOTKEY := "^!j"    ; 发给 Listary 的热键：^=Ctrl !=Alt j=J（Listary 里「显示 Listary」设成 Ctrl+Alt+J）
+                           ; ★ 不带 {Blind}：物理 Win 按着时 Blind 会保留 Win 状态，发 l 会变成 Win+L 锁屏（踩过）。
+                           ; ★ 用 J 不用 L：万一 Win 状态残留，Win+J 无系统绑定，不会锁屏；Win+L 是锁屏。
 
 g_rwinDownTick := 0
 g_rwinStartOpenAtDown := false
 g_rwinHeld := false
 g_rwinInjecting := false
+g_rwinPriorKey := ""              ; 按下 RWin 那一刻的 A_PriorKey（基线，判断期间有没有按别的键）
 
 $*RWin::{
-    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting
+    global g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, g_rwinPriorKey
     if (g_rwinInjecting || g_rwinHeld)
         return
     g_rwinHeld := true
+    g_rwinPriorKey := A_PriorKey
     g_rwinStartOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     g_rwinInjecting := true
     SendInput "{Blind}{RWin down}"
@@ -548,7 +599,7 @@ $*RWin::{
 }
 
 $*RWin Up::{
-    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting
+    global g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, g_rwinPriorKey
     if (g_rwinInjecting)
         return
     if (!g_rwinHeld)
@@ -556,14 +607,12 @@ $*RWin Up::{
     g_rwinHeld := false
     g_rwinInjecting := true
     ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
-    ; 2026-12-22：不再看时长，纯单按（没按别的键）无论按多久都发 Esc
-    if (g_rwinStartOpenAtDown || A_PriorKey != "RWin") {
+    if (g_rwinStartOpenAtDown || (A_PriorKey != g_rwinPriorKey && A_PriorKey != "RWin")) {
         SendInput "{Blind}{RWin up}"
         g_rwinInjecting := false
         return
     }
-    ; 纯轻敲：F13 轻敲（抑制开始菜单）-> RWin 松开 -> Esc
-    ; 不用 Shift（= 切输入法）/ Ctrl（= 单按 Esc + 经 Deskflow 双发），F13 无绑定。
+    ; 纯单按：F13 轻敲（抑制开始菜单）-> RWin 松开 -> Esc
     SendInput "{Blind}{F13 down}"
     Sleep 40
     SendInput "{Blind}{F13 up}"
@@ -622,6 +671,63 @@ $*LAlt Up::{
     g_lwinInjecting := false
     g_laltInjecting := false
 }
+
+
+; ============================================================
+; 左Win+D = 弹 Listary 搜索框（2026-12-22，替代原「右Win 长按弹 Listary」）
+;   · 用 #HotIf GetKeyState("LWin","P") 限定：只有【左 Win 物理按着】时 #d 热键才生效。
+;     ★ 必须用 #d（Win+D 组合热键），不能用裸 d：脚本注入了 {Blind}{LWin down}，
+;       AHK 逻辑上 Win 是按着的，裸 d 要求无修饰键、根本不触发（2026-12-22 踩过）。
+;     #d 触发时吞掉 D（不传给系统），原生 Win+D「显示桌面」在左 Win 期间不会触发。
+;   · 右 Win 按着时 #HotIf 条件为假 -> #d 不生效，D 正常传给系统 -> 右 Win+D 保持原生「显示桌面」。
+;   · 流程：F13 轻敲（抑制开始菜单）-> 注入 LWin up（松开 Win，让 Listary 能收到 ^!j）
+;     -> 发 ^!j 弹出 -> 置 g_lwinListaryFired，$*LWin Up 里就不再补发任何键。
+;   · ★ 不要加「前台是 Listary 就先 Esc」的预处理：实测手动 Ctrl+Alt+J 每次都能弹，
+;     那段多余 Esc 反而导致「按 Esc 关掉后 Win+D 不弹」（关掉后 Listary 隐藏窗口仍在前台，
+;     多余 Esc 破坏状态，紧跟的 ^!j 失效）。2026-12-22 踩过。
+;   · ★ 为什么先松开 Win：历史实测 Win 按着时发 ^!j，系统当成 Win+Ctrl+Alt+J，
+;     Listary 的 RegisterHotKey 匹配不上（收不到 WM_HOTKEY）。
+;   · ★ 不用 WinExist("ahk_exe Listary.exe") 判断搜索框：Listary 常驻有隐藏窗口，
+;     前台没搜索框时也返回句柄；要用前台进程名 WinGetProcessName("A")。
+; ============================================================
+; ★ 2026-12-22：触发条件从 GetKeyState("LWin","P") 改为脚本自己的状态机 g_lwinHeld。
+;   原因：第一次 Win+D 里脚本注入过 {Blind}{LWin up}，把系统键盘状态里的 Win 改成松开，
+;   Esc 关掉 Listary 后第二次按左 Win+D 时，GetKeyState("LWin","P") 读不到物理按下，
+;   #d 热键根本不触发 -> 表现为「Esc 关掉后再 Win+D 不弹」。g_lwinHeld 由 $*LWin 置位、
+;   $*LWin Up 复位，不受注入影响，更可靠。
+#HotIf g_lwinHeld
+#d:: {
+    global g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
+    ; 必须是本脚本正在处理的左 Win 按住（$*LWin 已注入 LWin down）
+    if (!g_lwinHeld || g_lwinInjecting)
+        return
+    g_lwinListaryFired := true
+    g_lwinInjecting := true
+    ; F13 轻敲：让系统认为「按过别的键」，随后的 Win 松开不弹开始菜单
+    SendInput "{Blind}{F13 down}"
+    Sleep 40
+    SendInput "{Blind}{F13 up}"
+    Sleep 40
+    ; 松开 Win（让 Listary 收到 ^!j）；不按回，用户松开物理左 Win 时 $*LWin Up 不补发
+    SendInput "{Blind}{LWin up}"
+    Sleep 50
+    ; ★★ 2026-12-22：直接发 ^!j 即可，不要做「前台是 Listary 就先 Esc」的预处理。
+    ;   实测手动 Ctrl+Alt+J 每次都能弹；那段多余的 Esc 才是「按 Esc 关掉后 Win+D 不弹」的元凶：
+    ;   关掉搜索框后 Listary 的隐藏窗口仍可能在前台，多余 Esc 破坏状态，紧跟的 ^!j 就不弹了。
+    ;   也不要用 fg 判据补发——窗口响应热键时前台短暂是 Listary.exe，判据不可靠。
+    SendInput LISTARY_HOTKEY
+    Sleep 200
+    ; ★★ 2026-12-22：主动复位状态机，不依赖物理松手事件。
+    ;   上面 {Blind}{LWin up} 让 Windows 认为 Win 松开，用户松开物理左 Win 时 $*LWin Up
+    ;   可能不再触发（逻辑状态已松开），g_lwinHeld 就会残留 true -> 下次 $*LWin 里
+    ;   if (g_lwinHeld) return 跳过注入，Win 没按下去，d 以裸键漏到下层（同花顺键盘精灵显示 d）。
+    ;   这里直接复位，保证下一次左 Win+D 是干净的开始。物理松手若真触发 Up，
+    ;   因 g_lwinHeld 已 false 会走 if (!g_lwinHeld) return，不会补发任何键，安全。
+    g_lwinHeld := false
+    g_lwinListaryFired := false
+    g_lwinInjecting := false
+}
+#HotIf
 
 
 #Esc:: {
@@ -3371,6 +3477,14 @@ CarefullySetTopMost(hwnd, title, retry := 0) {
         procName := WinGetProcessName("ahk_id " hwnd)
         winClass := WinGetClass("ahk_id " hwnd)
     }
+    ; ★ 桌面/任务栏窗口一律不置顶（2026-12-22 10:47 日志抓到）：
+    ;   Win+D 显示桌面时 WorkerW 会触发 SHOW 事件，被放行置顶后，再按 Win+D 恢复窗口时
+    ;   系统会把恢复的窗口（同花顺主窗口、短线精灵等）也设成 topmost 来压过置顶的桌面。
+    if (winClass = "WorkerW" || winClass = "Progman" || winClass = "Shell_TrayWnd") {
+        TM_Record("CarefullySetTopMost 跳过桌面窗口 [" winClass "] " procName)
+        return false
+    }
+
     if (procName = "hexin.exe" && !HexinTopAllowed.Has(winClass)) {
         TM_Record("CarefullySetTopMost 跳过 hexin.exe [" winClass "] " title)
         return false
@@ -3553,7 +3667,6 @@ TM_Tick() {
         return
 
     ; ---- 4) 状态变化：把现场整段写进日志 ----
-    old := TM_LAST_TOP
     TM_LAST_TOP := top
     ts := FormatTime(, "yyyy-MM-dd HH:mm:ss.fff")
 
@@ -3597,6 +3710,7 @@ TM_Tick() {
         cnt += 1
     }
     write("  [现场] ── 置顶变化瞬间现场结束 ──")
+    ; 注意：这里只记录日志，不做任何自动纠正（用户要求保留问题现场，便于排查是谁置顶的）
 }
 
 WinEventProc(hWinEventHook, event, hwnd, idObject, idChild, dwEventThread, dwmsEventTime) {
@@ -3673,7 +3787,7 @@ EventMessageHandler(wParam, lParam, msg, hwnd) {
         }
 
     } else if (event == EVENT_OBJECT_SHOW) {
-        if (class == "SysShadow" || ignoreShowTitles.Has(title)) {
+        if (class == "SysShadow" || class = "WorkerW" || class = "Progman" || class = "Shell_TrayWnd" || ignoreShowTitles.Has(title)) {
             return
         }
     
