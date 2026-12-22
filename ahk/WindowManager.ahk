@@ -441,19 +441,21 @@ $*LWin:: {
 
 
 ; ============================================================
-; 左Win 轻敲 = 切换中英文输入法（原 Startup\WinKeyIME.ahk 合并进来）
+; 左Win 单按 = 切换中英文输入法（原 Startup\WinKeyIME.ahk 合并进来）
 ;   原理：轻点一下左 Shift（对应 微软五笔/微软拼音 里勾选的「Shift」中/英文切换）
 ;   · 物理 LWin 按下/松开都拦下来，由这里自己补发「Win 按下」
 ;     -> Win+E / Win+R / Win+D 等组合键照常可用
-;   · 松开时若期间没按过别的键、且按住 ≤HOLD_TAP_LIMIT 毫秒（纯轻敲）：
+;   · 松开时若期间没按过别的键（纯单按，不看时长）：
 ;     先补发一次 LShift 轻敲（切中英文；系统认为按过别的键 -> 不弹开始菜单），再补发 Win 松开
-;   · 按住期间按过别的键（组合键不看时长）/ 按住太久 / 开始菜单本来开着：
-;     只补发 Win 松开，按普通 Win 键处理（长按会弹开始菜单）
+;   · 按住期间按过别的键（组合键）/ 开始菜单本来开着：
+;     只补发 Win 松开，按普通 Win 键处理
+;   · 2026-12-22：删掉「长按 >150ms 弹开始菜单」——单按 Win 现在无论按时长都切输入法；
+;     弹开始菜单改用「单按左 Alt」（见下方 LAlt 逻辑）。
 ;   · 注意：上面 #HotIf g_winFPending 里的 $*LWin 优先级更高（f→Win 补救），
 ;     那条路径下按下不会走这里，松开时靠 g_lwinHeld==false 直接放空，不补发任何键
 ; ============================================================
 
-HOLD_TAP_LIMIT := 150      ; 只按左Win且 ≤ 这个毫秒数算轻敲（切输入法）；> 算长按（弹开始菜单）
+HOLD_TAP_LIMIT := 150      ; 保留但不再用于 Win 单按判断（2026-12-22 起弹开始菜单改由左 Alt 单按负责）
 g_lwinDownTick := 0
 g_startOpenAtDown := false
 g_lwinHeld := false        ; 物理左Win是否正按着（同时用于忽略按住期间的自动重复 down）
@@ -473,11 +475,10 @@ IsStartLikeWindow(h) {
 $*LWin::{
     global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting
     ; g_lwinHeld：按住不放时系统会每 ~33ms 自动重复一次 down，
-    ; 必须忽略，否则会把 g_lwinDownTick 不停刷新，长按松手时被误判成轻敲
+    ; 必须忽略，否则重复 down 会重复补发
     if (g_lwinInjecting || g_lwinHeld)
         return
     g_lwinHeld := true
-    g_lwinDownTick := A_TickCount
     g_startOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     g_lwinInjecting := true
     SendInput "{Blind}{LWin down}"
@@ -485,17 +486,17 @@ $*LWin::{
 }
 
 $*LWin Up::{
-    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, HOLD_TAP_LIMIT
+    global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting
     if (g_lwinInjecting)
         return
     ; 按下不是这里处理的（如被 #HotIf g_winFPending 的 $*LWin 吞了）：什么都不补发
     if (!g_lwinHeld)
         return
     g_lwinHeld := false
-    heldMs := A_TickCount - g_lwinDownTick
     g_lwinInjecting := true
-    ; 组合键 / 长按 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
-    if (g_startOpenAtDown || A_PriorKey != "LWin" || heldMs > HOLD_TAP_LIMIT) {
+    ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
+    ; 2026-12-22：不再看时长，纯单按（没按别的键）无论按多久都走下面的切输入法分支
+    if (g_startOpenAtDown || A_PriorKey != "LWin") {
         SendInput "{Blind}{LWin up}"
         g_lwinInjecting := false
         return
@@ -513,11 +514,12 @@ $*LWin Up::{
 
 
 ; ============================================================
-; 右Win 轻敲 = 发 Esc（2026-12-21 改，原为呼出 Listary）
+; 右Win 单按 = 发 Esc（2026-12-21 改，原为呼出 Listary）
 ;   · 物理 RWin 按下/松开都拦下来，自己补发 RWin down/up
-;   · 纯轻敲（没按别的键、≤HOLD_TAP_LIMIT ms）：
+;   · 纯单按（没按别的键，不看时长）：
 ;       先补一次 F13 轻敲（让系统认为按过别的键 -> 松手不弹开始菜单），
 ;       再补 RWin 松开，然后发 Esc
+;       2026-12-22：删掉「长按 >150ms 弹开始菜单」，单按无论时长都发 Esc
 ;       ★ 抑制开始菜单绝不能用修饰键：
 ;         · Shift 轻敲 = 本机微软拼音/五笔的「中英文切换」（见 switchState() 和左 Win 逻辑），
 ;           用了会导致每按一次右 Win 就切一次输入法。
@@ -526,7 +528,7 @@ $*LWin Up::{
 ;         F13 是无绑定功能键，只用来打断开始菜单，不切输入法、不触发 Esc。
 ;       ★ 原来这里补 Ctrl 轻敲 + 发 Listary 热键（Ctrl+Alt+L）。
 ;         现在不再呼出 Listary —— Listary 搜索框改用别的入口（如双击 Ctrl）。
-;   · 组合键（RWin+E 等）/ 长按 / 开始菜单开着：只补发 RWin 松开，照普通 Win 键
+;   · 组合键（RWin+E 等）/ 开始菜单开着：只补发 RWin 松开，照普通 Win 键
 ; ============================================================
 
 g_rwinDownTick := 0
@@ -539,7 +541,6 @@ $*RWin::{
     if (g_rwinInjecting || g_rwinHeld)
         return
     g_rwinHeld := true
-    g_rwinDownTick := A_TickCount
     g_rwinStartOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     g_rwinInjecting := true
     SendInput "{Blind}{RWin down}"
@@ -547,16 +548,16 @@ $*RWin::{
 }
 
 $*RWin Up::{
-    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, HOLD_TAP_LIMIT
+    global g_rwinDownTick, g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting
     if (g_rwinInjecting)
         return
     if (!g_rwinHeld)
         return
     g_rwinHeld := false
-    heldMs := A_TickCount - g_rwinDownTick
     g_rwinInjecting := true
-    ; 组合键 / 长按 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
-    if (g_rwinStartOpenAtDown || A_PriorKey != "RWin" || heldMs > HOLD_TAP_LIMIT) {
+    ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
+    ; 2026-12-22：不再看时长，纯单按（没按别的键）无论按多久都发 Esc
+    if (g_rwinStartOpenAtDown || A_PriorKey != "RWin") {
         SendInput "{Blind}{RWin up}"
         g_rwinInjecting := false
         return
@@ -571,6 +572,55 @@ $*RWin Up::{
     Sleep 40
     SendInput "{Esc}"
     g_rwinInjecting := false
+}
+
+
+; ============================================================
+; 左Alt 单按 = 发 Win 键（弹开始菜单）；左Alt + 其他键 = 原样左 Alt（组合键照常）
+;   · 物理 LAlt 按下/松开都拦下来，自己补发 LAlt down/up
+;     -> Alt+Tab / Alt+F4 / Alt+字母 等组合键照常可用
+;   · 松开时若期间没按过别的键（A_PriorKey 仍是 "LAlt" = 纯单按）：
+;     补发 LAlt up 后，再注入一次 Win 键 down+up -> 弹开始菜单
+;   · 组合键（按住 Alt 期间按过别的键）：只补发 LAlt up，不发 Win
+;   · 2026-12-22 新增，替代原来「长按左 Win >150ms 弹开始菜单」的功能
+;   · ★ 注入的 LWin 会被本脚本 $*LWin 热键收到，必须设 g_lwinInjecting=true 屏蔽，
+;     否则会重复补发 Win down / 误触切输入法
+; ============================================================
+g_laltHeld := false
+g_laltInjecting := false
+
+$*LAlt::{
+    global g_laltHeld, g_laltInjecting
+    if (g_laltInjecting || g_laltHeld)
+        return
+    g_laltHeld := true
+    g_laltInjecting := true
+    SendInput "{Blind}{LAlt down}"
+    g_laltInjecting := false
+}
+
+$*LAlt Up::{
+    global g_laltHeld, g_laltInjecting, g_lwinInjecting
+    if (g_laltInjecting)
+        return
+    if (!g_laltHeld)
+        return
+    g_laltHeld := false
+    g_laltInjecting := true
+    ; 组合键（期间按过别的键：A_PriorKey 不是 LAlt）-> 正常补发 LAlt up，不发 Win
+    if (A_PriorKey != "LAlt") {
+        SendInput "{Blind}{LAlt up}"
+        g_laltInjecting := false
+        return
+    }
+    ; 纯单按：补发 LAlt up，再注入 Win 键 down+up 弹开始菜单
+    SendInput "{Blind}{LAlt up}"
+    g_lwinInjecting := true
+    SendInput "{LWin down}"
+    Sleep 40
+    SendInput "{LWin up}"
+    g_lwinInjecting := false
+    g_laltInjecting := false
 }
 
 
