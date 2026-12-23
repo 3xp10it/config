@@ -456,9 +456,14 @@ $*LWin:: {
 
 
 ; ============================================================
-; Win 键分工总览（2026-12-22 版，改 Win 相关热键前先看这里）
+; Win 键分工总览（2026-12-23 版，改 Win 相关热键前先看这里）
 ;   左Win（物理 LWin）：
 ;     · 单按（不搭配其他键，按多久都算） = 切换中英文输入法（补发 LShift 轻敲，不弹开始菜单）
+;     · 连按两次（第一次松开→第二次按下 ≤ LWIN_DOUBLE_MS，默认 400ms）
+;                                        = 弹开始菜单：第一次单按照常切输入法；
+;                                          第二次先补 LShift 切回（2 种输入法切两次=没切），
+;                                          再发一次完整 Win 点击（LWin down/up）→ 原生弹开始菜单
+;     · 开始菜单开着时单按               = 原生关闭开始菜单（只补发 LWin up，不切输入法）
 ;     · 左Win + 其他键                   = 普通 Win 组合键照常（先补 F13 防松手弹开始菜单）
 ;     · 左Win + D                        = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
 ;     · 左Win + F                        = 切回同花顺 switchToTHS
@@ -467,7 +472,9 @@ $*LWin:: {
 ;     · 单按                             = 发 Esc（F13 抑制菜单 → RWin up → Esc）；长按无功能
 ;     · 右Win + 其他键                   = 原生 Win 组合键照常
 ;     · 右Win + D                        = 原生 显示桌面/恢复（#d 只在 g_lwinHeld 时生效，不拦截）
-;   其他 #X 热键左右 Win 通用（AHK 的 # 不分左右）；开始菜单改为「单按左 Alt」弹出。
+;   其他 #X 热键左右 Win 通用（AHK 的 # 不分左右）。
+;   ★ 2026-12-23：左 Alt 不再拦截（恢复原生，Alt+1/2/3 等组合键在 xiadan 等程序里照常）；
+;     开始菜单改由「连按两次左 Win」弹出（原「单按左 Alt」方案已删除，含 tl50 特殊处理）。
 ; ============================================================
 
 
@@ -479,19 +486,26 @@ $*LWin:: {
 ;   · 松开时若期间没按过别的键（纯单按，不看时长）：
 ;     先补发一次 LShift 轻敲（切中英文；系统认为按过别的键 -> 不弹开始菜单），再补发 Win 松开
 ;   · 按住期间按过别的键（组合键）/ 开始菜单本来开着：
-;     只补发 Win 松开，按普通 Win 键处理
-;   · 2026-12-22：删掉「长按 >150ms 弹开始菜单」——单按 Win 现在无论按时长都切输入法；
-;     弹开始菜单改用「单按左 Alt」（见下方 LAlt 逻辑）。
+;     只补发 Win 松开，按普通 Win 键处理（开始菜单开着时就是原生关闭）
+;   · 2026-12-23：开始菜单改为「连按两次左 Win」（原「单按左 Alt」方案已删除）：
+;     第一次单按照常切输入法，松开时记下时刻 g_lwinLastTapUpTick；
+;     若 LWIN_DOUBLE_MS 内又单按一次左 Win（按下时置 g_lwinSecondTap，这次按下先不注入 LWin down）：
+;     松开时先补 LShift 轻敲把输入法切回（2 种输入法切两次=没切），
+;     再发一次完整 Win 点击（LWin down 40ms / LWin up）→ 原生弹出开始菜单。
 ;   · 注意：上面 #HotIf g_winFPending 里的 $*LWin 优先级更高（f→Win 补救），
 ;     那条路径下按下不会走这里，松开时靠 g_lwinHeld==false 直接放空，不补发任何键
 ; ============================================================
 
-HOLD_TAP_LIMIT := 150      ; 保留但不再用于 Win 单按判断（2026-12-22 起弹开始菜单改由左 Alt 单按负责）
+HOLD_TAP_LIMIT := 150      ; 保留但不再用于 Win 单按判断
+LWIN_DOUBLE_MS := 400      ; 连按两次左 Win 弹开始菜单的最大间隔（第一次松开 → 第二次按下，ms）
 g_lwinDownTick := 0
 g_startOpenAtDown := false
 g_lwinHeld := false        ; 物理左Win是否正按着（同时用于忽略按住期间的自动重复 down）
 g_lwinInjecting := false   ; 正在补发按键中（避免自己的注入再触发本热键）
 g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary（弹出后松开不再补发任何键）
+g_lwinLastTapUpTick := 0   ; 上一次「单按切输入法」的松开时刻（A_TickCount），用于连按两次判定
+g_lwinSecondTap := false   ; 本次按下是连按的第二下（按下时未注入 LWin down，松开时切回输入法 + 弹开始菜单）
+g_lwinTapInject := false    ; 正在注入本脚本自己的 Win 点击（连按第二下弹菜单），防止被 $*LWin 自己收到
 
 IsStartLikeWindow(h) {
     buf := Buffer(512, 0)
@@ -506,13 +520,25 @@ IsStartLikeWindow(h) {
 
 $*LWin::{
     global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
-    ; g_lwinHeld：按住不放时系统会每 ~33ms 自动重复一次 down，
-    ; 必须忽略，否则重复 down 会重复补发
-    if (g_lwinInjecting || g_lwinHeld)
+    global g_lwinLastTapUpTick, g_lwinSecondTap, LWIN_DOUBLE_MS, g_lwinTapInject
+    ; g_lwinHeld：按住不放时系统会每 ~33ms 自动重复一次 down，必须忽略，否则重复 down 会重复补发
+    ; g_lwinTapInject：本脚本正在注入自己的 Win 点击（连按第二下弹开始菜单），防止被自己触发
+    ; ★ 不能用 g_lwinInjecting 挡「按下」：上一次单按的松开处理要先补 LShift 40ms+40ms 再补 Win up，
+    ;   手快时第二次按下会在这段 Sleep 里到达（热键线程可打断 Sleep），那时 g_lwinInjecting 还是 true，
+    ;   挡掉的话第二次按下/松开全被吞掉 -> 连按两次不弹菜单（2026-12-23 踩过）。
+    if (g_lwinHeld || g_lwinTapInject)
         return
     g_lwinHeld := true
     g_lwinListaryFired := false
     g_startOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+    ; ★ 连按两次左 Win 弹开始菜单（2026-12-23）：开始菜单没开着，且距上次单按松开不超过 LWIN_DOUBLE_MS
+    if (!g_startOpenAtDown && g_lwinLastTapUpTick && (A_TickCount - g_lwinLastTapUpTick <= LWIN_DOUBLE_MS)) {
+        g_lwinSecondTap := true
+        g_lwinLastTapUpTick := 0
+        ; 这次按下先不注入 LWin down：等松开时先补 LShift 把输入法切回，再发完整 Win 点击弹菜单
+        return
+    }
+    g_lwinSecondTap := false
     g_lwinInjecting := true
     SendInput "{Blind}{LWin down}"
     g_lwinInjecting := false
@@ -520,22 +546,53 @@ $*LWin::{
 
 $*LWin Up::{
     global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
-    if (g_lwinInjecting)
-        return
+    global g_lwinLastTapUpTick, g_lwinSecondTap, g_lwinTapInject
     ; 按下不是这里处理的（如被 #HotIf g_winFPending 的 $*LWin 吞了）：什么都不补发
     if (!g_lwinHeld)
+        return
+    ; 连按第二下（g_lwinSecondTap）：上一次单按的松开处理可能还在 Sleep 注入中（g_lwinInjecting=true），
+    ; 这一下必须照常处理，不能被 g_lwinInjecting 挡掉（否则第二次点击丢失 -> 不弹菜单）
+    if (g_lwinInjecting && !g_lwinSecondTap)
         return
     g_lwinHeld := false
     ; 本次按住已通过 Win+D 弹出 Listary：热键里已松开 Win 且未按回，
     ; 这里再补 {LWin up} 会造成一次完整 Win 点击 -> 弹开始菜单 + Listary 消失。什么都不补发。
     if (g_lwinListaryFired) {
         g_lwinListaryFired := false
+        g_lwinSecondTap := false
         return
     }
     g_lwinInjecting := true
-    ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，补发松开
-    ; 2026-12-22：不再看时长，纯单按（没按别的键）无论按多久都走下面的切输入法分支
-    if (g_startOpenAtDown || A_PriorKey != "LWin") {
+    ; ★ 连按的第二下：先补 LShift 轻敲把第一次切过去的输入法切回（2 种输入法切两次=没切），
+    ;   再发一次完整 Win 点击（LWin down 40ms / LWin up）-> 原生弹出开始菜单
+    if (g_lwinSecondTap) {
+        g_lwinSecondTap := false
+        g_lwinLastTapUpTick := 0
+        if (A_PriorKey != "LWin") {      ; 第二下按住期间又按了别的键（极少见）：不发 Win 点击
+            g_lwinInjecting := false
+            return
+        }
+        SendInput "{Blind}{LShift down}"
+        Sleep 40
+        SendInput "{Blind}{LShift up}"
+        Sleep 40
+        g_lwinTapInject := true
+        SendInput "{LWin down}"
+        Sleep 40
+        SendInput "{LWin up}"
+        g_lwinTapInject := false
+        g_lwinInjecting := false
+        return
+    }
+    ; 开始菜单本来开着 -> 当普通 Win 点击：只补发松开，原生关闭开始菜单（不切输入法）
+    if (g_startOpenAtDown) {
+        SendInput "{Blind}{LWin up}"
+        g_lwinInjecting := false
+        g_lwinLastTapUpTick := 0
+        return
+    }
+    ; 组合键（按住期间按过别的键：A_PriorKey 不是 LWin）-> 普通 Win 组合键
+    if (A_PriorKey != "LWin") {
         ; ★ 2026-12-22：组合键松开也要先 F13 轻敲（和右 Win 单按分支同一招）。
         ;   原来这里只补裸 LWin up：按下时注入的 LWin down + 这里补的 LWin up
         ;   凑成一次完整 Win 点击 -> Win+F / Win+C 等组合键松开后开始菜单弹出来。
@@ -547,11 +604,14 @@ $*LWin Up::{
         Sleep 40
         SendInput "{Blind}{LWin up}"
         g_lwinInjecting := false
+        g_lwinLastTapUpTick := 0
         return
     }
-    ; 纯轻敲：Shift 按下 -> 等40ms -> Shift 松开 -> 等40ms -> Win 松开
+    ; 纯轻敲：先记下松开时刻（放在 Sleep 之前：手快时第二次按下会在下面 Sleep 期间到达，
+    ; 那时要用到这里的时刻做连按判定），再 Shift 按下 -> 等40ms -> Shift 松开 -> 等40ms -> Win 松开
     ; 必须带 {Blind}：否则 AHK 会先把「逻辑上还按着的 Win」松开再按 Shift，反而触发开始菜单
     ; 中间留间隔：给系统时间把这次 Shift 记成「按过别的键」，Win 松开时才不会弹开始菜单
+    g_lwinLastTapUpTick := A_TickCount
     SendInput "{Blind}{LShift down}"
     Sleep 40
     SendInput "{Blind}{LShift up}"
@@ -625,52 +685,11 @@ $*RWin Up::{
 
 
 ; ============================================================
-; 左Alt 单按 = 发 Win 键（弹开始菜单）；左Alt + 其他键 = 原样左 Alt（组合键照常）
-;   · 物理 LAlt 按下/松开都拦下来，自己补发 LAlt down/up
-;     -> Alt+Tab / Alt+F4 / Alt+字母 等组合键照常可用
-;   · 松开时若期间没按过别的键（A_PriorKey 仍是 "LAlt" = 纯单按）：
-;     补发 LAlt up 后，再注入一次 Win 键 down+up -> 弹开始菜单
-;   · 组合键（按住 Alt 期间按过别的键）：只补发 LAlt up，不发 Win
-;   · 2026-12-22 新增，替代原来「长按左 Win >150ms 弹开始菜单」的功能
-;   · ★ 注入的 LWin 会被本脚本 $*LWin 热键收到，必须设 g_lwinInjecting=true 屏蔽，
-;     否则会重复补发 Win down / 误触切输入法
+; 左Alt：2026-12-23 起本脚本不再拦截，恢复系统原生行为（Alt+Tab / Alt+F4 / Alt+1/2/3 等组合键照常）。
+;   · 原「单按左 Alt 弹开始菜单」已删除（含 tl50 系统菜单模式取消 LAltCancelTl50Menu 和兜底重试 LAltRetryStartMenu）：
+;     无菜单栏窗口(tl50 / xiadan 等)按 Alt 会进入系统菜单模式吃掉注入的 Win 点击，要逐个程序特殊处理太麻烦。
+;   · 开始菜单改由「连按两次左 Win」弹出（见上方 LWin 逻辑）。
 ; ============================================================
-g_laltHeld := false
-g_laltInjecting := false
-
-$*LAlt::{
-    global g_laltHeld, g_laltInjecting
-    if (g_laltInjecting || g_laltHeld)
-        return
-    g_laltHeld := true
-    g_laltInjecting := true
-    SendInput "{Blind}{LAlt down}"
-    g_laltInjecting := false
-}
-
-$*LAlt Up::{
-    global g_laltHeld, g_laltInjecting, g_lwinInjecting
-    if (g_laltInjecting)
-        return
-    if (!g_laltHeld)
-        return
-    g_laltHeld := false
-    g_laltInjecting := true
-    ; 组合键（期间按过别的键：A_PriorKey 不是 LAlt）-> 正常补发 LAlt up，不发 Win
-    if (A_PriorKey != "LAlt") {
-        SendInput "{Blind}{LAlt up}"
-        g_laltInjecting := false
-        return
-    }
-    ; 纯单按：补发 LAlt up，再注入 Win 键 down+up 弹开始菜单
-    SendInput "{Blind}{LAlt up}"
-    g_lwinInjecting := true
-    SendInput "{LWin down}"
-    Sleep 40
-    SendInput "{LWin up}"
-    g_lwinInjecting := false
-    g_laltInjecting := false
-}
 
 
 ; ============================================================
