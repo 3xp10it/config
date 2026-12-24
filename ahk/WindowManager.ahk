@@ -826,7 +826,7 @@ ActivateWorkBuddy() {
 #+f::fullscreen_current_window
 
 ; ============================================================
-; Ctrl+J / Ctrl+K → 下 / 上 方向键
+; Ctrl+J / Ctrl+K → 下 / 上 方向键；Ctrl+H / Ctrl+L → 左 / 右 方向键
 ;
 ; 为什么要「抬 Ctrl → 发键 → 还原」：
 ;   热键触发时 Ctrl 逻辑上按着，直接发 Down 应用会收到 Ctrl+↓
@@ -847,6 +847,8 @@ ActivateWorkBuddy() {
 
 ^j::SendArrowKey("Down")
 ^k::SendArrowKey("Up")
+^h::SendArrowKey("Left")
+^l::SendArrowKey("Right")
 
 SendArrowKey(key) {
     global g_capsHeld, g_capsRepeated, g_ctrlRepeated, g_injCtrlUpN, g_injCtrlDownN
