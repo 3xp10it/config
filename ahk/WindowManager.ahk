@@ -749,70 +749,30 @@ $*RWin Up::{
 #HotIf
 
 
-#Esc::ActivateWorkBuddy()
+#Esc::RunAsync(ActivateWorkBuddy)   ; 不带 key：不做 10s 去重，#Esc 可连续按
 
-; Win+Esc 切回 WorkBuddy（2026-12-24 加固 v3：SetWindowPos 强制提到 TOPMOST 最顶 + 延迟采样防抢回）
+; Win+Esc 切回 WorkBuddy（2026-12-24 加固 v3：SetWindowPos 强制提到 TOPMOST 最顶）
 ; 现场日志(15:46:14)证实 #Esc 触发且 WinActivate 报成功、前台已是 WorkBuddy，
 ; 但屏幕上 tl50 仍盖着它 —— WorkBuddy/tl50/TLBrowser 都是 TOPMOST，WinActivate 只设前台
-; 活动窗口，不保证把它提到置顶带最上层。故先用 SetWindowPos(HWND_TOPMOST) 强制提到最顶，
-; 并在 350ms 后复采：若被抢回则 AttachThreadInput 强切。
+; 活动窗口，不保证把它提到置顶带最上层。故先用 SetWindowPos(HWND_TOPMOST) 强制提到最顶。
+; 2026-12-24 19:20：原来 #Esc 同步执行 + Sleep 350，会占住热键线程 → 改 RunAsync。
+; 2026-12-24 19:30：延迟复采里的「强切回」整个去掉 —— 100ms 版本实测再没触发过抢回，
+;   之前 350ms 版本里那些「被抢回」其实大多是用户自己快速按 Win+F 切到同花顺被误判。
+;   WinActivate + WinSetAlwaysOnTop 是同步完成的，正常路径不需要延迟补刀；
+;   现在延迟复采和观察定时器都删了，激活完即结束。
 ActivateWorkBuddy() {
     hwnd := WinExist("WorkBuddy AI")
-    fg0 := DllCall("GetForegroundWindow", "Ptr")
-    fgProc := "", fgClass := "", fgTitle := ""
-    try fgProc := WinGetProcessName("ahk_id " fg0)
-    try fgClass := WinGetClass("ahk_id " fg0)
-    try fgTitle := WinGetTitle("ahk_id " fg0)
-    tag := "#Esc: 触发 前台=" Format("0x{:X}", fg0) " [" fgProc "][" fgClass "] " fgTitle
-        . " -> " Format("0x{:X}", hwnd)
     if !hwnd {
-        write(tag " 未找到,拉起")
         Run("D:/Program Files/WorkBuddyAI/WorkBuddyAI.exe")
         return
     }
     if (WinGetMinMax("ahk_id " hwnd) == -1)
         WinRestore("ahk_id " hwnd)
-    ; 复制代码跳 tl50 时前台可能是 tl50 置顶键盘精灵(#32770 标题空)，发 Esc 让它收起
-    if (fgProc = "tl50v2.exe" && fgClass = "#32770" && fgTitle = "") {
-        SendInput "{Esc}"
-        Sleep 60
-    }
     ; 强制把 WorkBuddy 提到 TOPMOST 带最上层，压过 tl50/TLBrowser
     ; 用内置 WinSetAlwaysOnTop（等价 SetWindowPos HWND_TOPMOST），避免 DllCall 传 -1 报 Invalid arg type
     WinSetAlwaysOnTop(true, "ahk_id " hwnd)
     try WinActivate("ahk_id " hwnd)
     WinWaitActive("ahk_id " hwnd,, 0.2)
-    ; 延迟采样：350ms 后是否仍在前台（防被 tl50 抢回）
-    Sleep 350
-    fg1 := DllCall("GetForegroundWindow", "Ptr")
-    if (fg1 != hwnd) {
-        curTid := DllCall("GetCurrentThreadId", "UInt")
-        fgTid := fg1 ? DllCall("GetWindowThreadProcessId", "Ptr", fg1, "Ptr", 0, "UInt") : 0
-        tgtTid := DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "Ptr", 0, "UInt")
-        attachedFg := false
-        attachedTgt := false
-        if (fgTid && fgTid != curTid) {
-            DllCall("AttachThreadInput", "UInt", curTid, "UInt", fgTid, "Int", true)
-            attachedFg := true
-        }
-        if (tgtTid && tgtTid != curTid) {
-            DllCall("AttachThreadInput", "UInt", curTid, "UInt", tgtTid, "Int", true)
-            attachedTgt := true
-        }
-        WinSetAlwaysOnTop(true, "ahk_id " hwnd)
-        DllCall("BringWindowToTop", "Ptr", hwnd)
-        DllCall("SetForegroundWindow", "Ptr", hwnd)
-        try WinActivate("ahk_id " hwnd)
-        if (attachedFg)
-            DllCall("AttachThreadInput", "UInt", curTid, "UInt", fgTid, "Int", false)
-        if (attachedTgt)
-            DllCall("AttachThreadInput", "UInt", curTid, "UInt", tgtTid, "Int", false)
-        Sleep 150
-        fg2 := DllCall("GetForegroundWindow", "Ptr")
-        write(tag " 350ms被抢回->强切 " (fg2 = hwnd ? "成功" : "仍失败") " fg=" Format("0x{:X}", fg2))
-    } else {
-        write(tag " 350ms保持前台")
-    }
 }
 
 ; ----- 同花顺遮罩控制热键 -----
@@ -2594,6 +2554,10 @@ openRiLi() {
 switchToTHS() {
     THS_path := "D:\THS\hexin.exe"
     SetTitleMatchMode("RegEx")
+    ; 切到同花顺时把 WorkBuddy 取消置顶，否则 #Esc 刚给它设的 TOPMOST 会让它一直盖在同花顺上面
+    wb_hwnd := WinExist("WorkBuddy AI")
+    if (wb_hwnd)
+        try WinSetAlwaysOnTop(false, "ahk_id " wb_hwnd)
     
     ths_hwnd := WinExist("同花顺\(.*\).* ahk_exe hexin.exe")
     if (ths_hwnd) {
