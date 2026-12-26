@@ -2646,16 +2646,17 @@ switchToTL50() {
     tl50_path := "D:\Program Files\tl50\tl50v2.exe"
     
 
-    SetTitleMatchMode("RegEx")
-
     ; 切回 tl50 时顺带把 guba/xueqiu/jiucai 三个股吧窗口最小化,
     ; 避免它们被单独置顶后遮挡 tl50 (2026-12-26)
-    for title in ["^guba$", "^xueqiu$", "^jiucai$"] {
+    SetTitleMatchMode(1)  ; 前缀匹配, 比 RegEx 快; 后面仍会切回 RegEx
+    for title in ["guba", "xueqiu", "jiucai"] {
         try {
             if (hwnd := WinExist(title " ahk_exe python.exe"))
                 WinMinimize("ahk_id " hwnd)
         }
     }
+
+    SetTitleMatchMode("RegEx")
 
     if CheckProcessExist("tl50v2.exe") = 0
         Run(tl50_path)
