@@ -2648,6 +2648,15 @@ switchToTL50() {
 
     SetTitleMatchMode("RegEx")
 
+    ; 切回 tl50 时顺带把 guba/xueqiu/jiucai 三个股吧窗口最小化,
+    ; 避免它们被单独置顶后遮挡 tl50 (2026-12-26)
+    for title in ["^guba$", "^xueqiu$", "^jiucai$"] {
+        try {
+            if (hwnd := WinExist(title " ahk_exe python.exe"))
+                WinMinimize("ahk_id " hwnd)
+        }
+    }
+
     if CheckProcessExist("tl50v2.exe") = 0
         Run(tl50_path)
     else {
