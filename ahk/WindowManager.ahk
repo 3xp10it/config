@@ -458,11 +458,13 @@ $*LWin:: {
 ; ============================================================
 ; Win 键分工总览（2026-12-23 版，改 Win 相关热键前先看这里）
 ;   左Win（物理 LWin）：
-;     · 单按（不搭配其他键，按多久都算） = 切换中英文输入法（补发 LShift 轻敲，不弹开始菜单）
+;     · 单按（不搭配其他键，按住 ≤ LWIN_TAP_MAX_MS=200ms） = 切换中英文输入法（补发 LShift 轻敲，不弹开始菜单）
+;     · 单按但长按（按住 > 200ms 才松开） = 什么都不做（不切输入法、不弹开始菜单；补 F13 后补 LWin up）
 ;     · 连按两次（第一次松开→第二次按下 ≤ LWIN_DOUBLE_MS，默认 400ms）
 ;                                        = 弹开始菜单：第一次单按照常切输入法；
 ;                                          第二次先补 LShift 切回（2 种输入法切两次=没切），
 ;                                          再发一次完整 Win 点击（LWin down/up）→ 原生弹开始菜单
+;                                          （第二次按住 > 200ms 不算连按，什么都不做）
 ;     · 开始菜单开着时单按               = 原生关闭开始菜单（只补发 LWin up，不切输入法）
 ;     · 左Win + 其他键                   = 普通 Win 组合键照常（先补 F13 防松手弹开始菜单）
 ;     · 左Win + D                        = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
@@ -483,8 +485,10 @@ $*LWin:: {
 ;   原理：轻点一下左 Shift（对应 微软五笔/微软拼音 里勾选的「Shift」中/英文切换）
 ;   · 物理 LWin 按下/松开都拦下来，由这里自己补发「Win 按下」
 ;     -> Win+E / Win+R / Win+D 等组合键照常可用
-;   · 松开时若期间没按过别的键（纯单按，不看时长）：
-;     先补发一次 LShift 轻敲（切中英文；系统认为按过别的键 -> 不弹开始菜单），再补发 Win 松开
+;   · 松开时若期间没按过别的键（纯单按）：
+;     - 按住 ≤ LWIN_TAP_MAX_MS（200ms）：补发一次 LShift 轻敲（切中英文；系统认为按过别的键 ->
+;       不弹开始菜单），再补发 Win 松开
+;     - 按住 > LWIN_TAP_MAX_MS（长按）：不切输入法，补 F13 轻敲（防弹开始菜单）再补发 Win 松开
 ;   · 按住期间按过别的键（组合键）/ 开始菜单本来开着：
 ;     只补发 Win 松开，按普通 Win 键处理（开始菜单开着时就是原生关闭）
 ;   · 2026-12-23：开始菜单改为「连按两次左 Win」（原「单按左 Alt」方案已删除）：
@@ -496,7 +500,7 @@ $*LWin:: {
 ;     那条路径下按下不会走这里，松开时靠 g_lwinHeld==false 直接放空，不补发任何键
 ; ============================================================
 
-HOLD_TAP_LIMIT := 150      ; 保留但不再用于 Win 单按判断
+LWIN_TAP_MAX_MS := 200     ; 左Win 单按（切输入法）最长按住时长；超过按「长按」处理：不切输入法
 LWIN_DOUBLE_MS := 400      ; 连按两次左 Win 弹开始菜单的最大间隔（第一次松开 → 第二次按下，ms）
 g_lwinDownTick := 0
 g_startOpenAtDown := false
@@ -529,6 +533,7 @@ $*LWin::{
     if (g_lwinHeld || g_lwinTapInject)
         return
     g_lwinHeld := true
+    g_lwinDownTick := A_TickCount      ; 用于松开时判断「点按(≤200ms)」还是「长按(>200ms)」
     g_lwinListaryFired := false
     g_startOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     ; ★ 连按两次左 Win 弹开始菜单（2026-12-23）：开始菜单没开着，且距上次单按松开不超过 LWIN_DOUBLE_MS
@@ -546,7 +551,7 @@ $*LWin::{
 
 $*LWin Up::{
     global g_lwinDownTick, g_startOpenAtDown, g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
-    global g_lwinLastTapUpTick, g_lwinSecondTap, g_lwinTapInject
+    global g_lwinLastTapUpTick, g_lwinSecondTap, LWIN_DOUBLE_MS, g_lwinTapInject, LWIN_TAP_MAX_MS
     ; 按下不是这里处理的（如被 #HotIf g_winFPending 的 $*LWin 吞了）：什么都不补发
     if (!g_lwinHeld)
         return
@@ -568,6 +573,12 @@ $*LWin Up::{
     if (g_lwinSecondTap) {
         g_lwinSecondTap := false
         g_lwinLastTapUpTick := 0
+        ; 第二次按住超过 LWIN_TAP_MAX_MS：不算「点按」，什么都不做
+        ; （这次按下没注入过 LWin down，也无需补松开）
+        if (A_TickCount - g_lwinDownTick > LWIN_TAP_MAX_MS) {
+            g_lwinInjecting := false
+            return
+        }
         if (A_PriorKey != "LWin") {      ; 第二下按住期间又按了别的键（极少见）：不发 Win 点击
             g_lwinInjecting := false
             return
@@ -598,6 +609,19 @@ $*LWin Up::{
         ;   凑成一次完整 Win 点击 -> Win+F / Win+C 等组合键松开后开始菜单弹出来。
         ;   F13 是无绑定功能键，让系统认为「期间按过别的键」，松开 Win 就不弹菜单，
         ;   且组合键本身（按 Win 期间按下的那个键）已经生效，不受影响。
+        SendInput "{Blind}{F13 down}"
+        Sleep 40
+        SendInput "{Blind}{F13 up}"
+        Sleep 40
+        SendInput "{Blind}{LWin up}"
+        g_lwinInjecting := false
+        g_lwinLastTapUpTick := 0
+        return
+    }
+    ; 长按单按（按住 > LWIN_TAP_MAX_MS）：不切输入法、不弹开始菜单。
+    ; 仍必须补 F13 轻敲再补 LWin up：否则按下注入的 LWin down + 这里的 LWin up
+    ; 凑成一次完整 Win 点击 -> 松手弹开始菜单。
+    if (A_TickCount - g_lwinDownTick > LWIN_TAP_MAX_MS) {
         SendInput "{Blind}{F13 down}"
         Sleep 40
         SendInput "{Blind}{F13 up}"
