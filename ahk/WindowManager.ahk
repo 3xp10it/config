@@ -404,8 +404,10 @@ RunAsyncWorker(fn, key) {
 ;             生效时把 Win 的按下整个吞掉、什么都不发 → 系统压根不知道 Win 按过，
 ;             自然没有开始菜单、没有灰屏；同时补一次 switchToTHS。
 ;
-; 那个漏出去的 f：先用 UIA 确认焦点在输入框（SkUIAIsEdit），是才发 Backspace 擦掉；
-;   判不出来就不擦（Backspace 在资源管理器/浏览器里是「后退」，宁可留 f 也不能跳页）。
+; 那个漏出去的 f（可能连按出好几个）：先用 UIA 确认焦点在输入框（SkUIAIsEdit），
+;   是才发 Esc 把输入框清空（Backspace 只删一个字符，累积多个 f 删不干净；
+;   Esc 在 WorkBuddy/多数输入框里等于清空/取消输入）；判不出来就不发
+;   （Esc 在非输入框可能关弹窗/退全屏，宁可留个 f 也别乱发）。
 ;   每次补救都会往 d:\WinHistory.log 写一行「f→Win 间隔 xx ms」，方便调窗口。
 ; 误判窗口：g_winFWindowMs（默认 60ms）。打完字 60ms 内又按 Win 会被吞掉，
 ;           嫌窗口太大就调小，设 0 关闭整个补救。
@@ -439,15 +441,17 @@ $*LWin:: {
     interval := A_TickCount - g_bareFTick
     write("WinF补救: f→Win 间隔 " . interval . "ms（窗口 " . g_winFWindowMs . "ms）")
 
-    ; 那一下 f 已经落进前台窗口了，能确认焦点在输入框里就擦掉。
-    ; ★ 必须先用 UIA 确认是编辑态：不是输入框的时候 Backspace 在资源管理器/
-    ;   浏览器里是「后退」，乱发会跳页。判不了就不擦（宁可留个 f，也别跳页）。
+    ; 那一下（或几下）f 已经落进前台窗口了，能确认焦点在输入框里就清掉。
+    ; ★ 必须先用 UIA 确认是编辑态：不是输入框的时候 Esc 可能关弹窗/退全屏，
+    ;   乱发会误操作。判不了就不发（宁可留个 f，也别乱发）。
+    ; ★ 用 Esc 而不是 Backspace：Backspace 只删最后一个字符，手快连按出多个 f
+    ;   时删不干净；Esc 直接把输入框清空/取消输入。
     ; ★ Send 必须带 {Blind}：此刻 Win 物理上按着（只是被我们吞了，系统不知道），
     ;   非 blind 的 Send 会先补一个 LWin up、发完再补 LWin down，
     ;   那个 LWin down 会让系统认为 Win 被按过 → 松手就弹开始菜单。
     if SkUIAIsEdit() {
-        KeyWait("f", "U T0.2")        ; 等物理 f 松开，避免 f-up 落在 Backspace 之后
-        Send("{Blind}{Backspace}")
+        KeyWait("f", "U T0.2")        ; 等物理 f 松开，避免 f-up 落在 Esc 之后
+        Send("{Blind}{Escape}")
     }
 
     RunAsync(switchToTHS, "ths")
