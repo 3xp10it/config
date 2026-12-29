@@ -468,8 +468,8 @@ $*LWin:: {
 ; ============================================================
 ; Win 键分工总览（2026-12-29 简化版，改 Win 相关热键前先看这里）
 ;   左Win（物理 LWin）：按下/松开都放行给系统，按下时补 F13 抑制松手弹开始菜单
-;     · 单按（不搭配其他键，按住 ≤ LWIN_TAP_MAX_MS=200ms） = 切换中英文输入法（松开时补发 LShift 轻敲）
-;     · 长按（按住 > 200ms 才松开） = 什么都不做（不切输入法、不弹开始菜单）
+;     · 轻点（不搭配其他键，按住 ≤ LWIN_TAP_MAX_MS=150ms） = 切换中英文输入法（松开时补发 LShift 轻敲）
+;     · 长按（按住 > 150ms 才松开） = 打开系统开始菜单（不切输入法）
 ;     · 开始菜单开着时单按       = 原生关闭开始菜单（不切输入法）
 ;     · 左Win + 其他键           = 普通 Win 组合键照常
 ;     · 左Win + D                = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
@@ -488,18 +488,18 @@ $*LWin:: {
 ; 左Win 设计（2026-12-29 简化版：删掉自装键盘钩子）
 ;   物理左 Win 的按下/松开都原样放行给系统（~*LWin 放行按下，不拦松开），
 ;   只在按下时补一次 F13 轻敲：系统认为按住 Win 期间按过别的键，松手就不会弹开始菜单。
-;     · 单按（≤200ms，期间没按别的键） = 松开时补发 LShift 轻敲，切换中英文输入法
-;     · 长按（>200ms）                  = 不切输入法、不弹开始菜单
+;     · 轻点（≤150ms，期间没按别的键） = 松开时补发 LShift 轻敲，切换中英文输入法
+;     · 长按（>150ms，期间没按别的键）= 松开时打开系统开始菜单（显式发 Ctrl+Esc）
 ;     · 左Win + 其他键                  = 普通 Win 组合键照常（F13 已抑制松手弹菜单）
 ;     · 左Win + D                       = 弹 Listary（#d 里注入 LWin up 后发 ^!j）
 ;     · 左Win + F                       = 切回同花顺 switchToTHS
-;     · 开始菜单开着时单按左 Win        = 原生关闭开始菜单，不切输入法
-;   开始菜单改用系统原生 Ctrl+Esc（不再用双击左 Win）。
+;     · 开始菜单开着时按左 Win          = 原生关闭开始菜单，不切输入法
+;   另：Ctrl+Esc 原生也能打开开始菜单（不再用双击左 Win）。
 ;   ★ 注意：f→Win 补救的 $*LWin（#HotIf g_winFPending）吞掉按下时置 g_lwinSwallowed，
 ;     松开时直接放空。
 ; ============================================================
 
-LWIN_TAP_MAX_MS := 200     ; 左Win 单按（切输入法）最长按住时长；超过按「长按」处理：不切输入法
+LWIN_TAP_MAX_MS := 150     ; 左Win 轻点（切输入法）最长按住时长；超过按「长按」处理：打开开始菜单
 g_lwinDownTick := 0
 g_lwinHeld := false        ; 物理左Win是否正按着（Win+D 热键条件用）
 g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary
@@ -550,11 +550,17 @@ $*LWin Up:: {
     dur := A_TickCount - g_lwinDownTick
     if (dur < 0 || dur > 3000)
         dur := 0
-    ; 纯轻敲（期间没按过别的键）且没超过阈值：补发 LShift 轻敲切换中英文输入法
-    if (A_PriorKey = "LWin" && dur <= LWIN_TAP_MAX_MS) {
-        SendInput "{Blind}{LShift down}"
-        Sleep 40
-        SendInput "{Blind}{LShift up}"
+    ; 期间没按过别的键（纯左Win 单按）才分流：轻点切输入法，长按打开开始菜单
+    if (A_PriorKey = "LWin") {
+        if (dur <= LWIN_TAP_MAX_MS) {
+            SendInput "{Blind}{LShift down}"
+            Sleep 40
+            SendInput "{Blind}{LShift up}"
+        } else {
+            ; F13 已抑制原生松手弹菜单，这里显式发 Ctrl+Esc 打开开始菜单
+            Sleep 20
+            SendInput "{Blind}{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+        }
     }
 }
 
