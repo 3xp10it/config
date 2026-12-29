@@ -583,13 +583,82 @@ OnLWinLongHold() {
     if AnyOtherKeyDown()
         return
     g_lwinLongOpened := true
-    ; 物理 Win 还按着：先补 LWin up 释放，再发 Ctrl+Esc 打开开始菜单（否则是 Win+Ctrl+Esc 无效）
+    ; 用 UIA 直接 Invoke 任务栏「开始」按钮：全程不碰键盘状态，Win 逻辑按下状态不断，
+    ; 慢按组合键时不存在「Win 被临时释放」的空窗期。
+    uiaOk := OpenStartMenuViaUIA()
+    if uiaOk {
+        ; UIA Invoke 是跨进程调用，菜单异步弹出：等它真正到前台再返回，
+        ; 这样期间按下的组合键热键（排队等主线程）之后能看到菜单已开并关掉它；
+        ; 若组合键已经抢在前面执行完（g_lwinCombo），这里把刚弹出的菜单关掉，别盖住目标窗口。
+        Loop 12 {
+            if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+                break
+            Sleep 15
+        }
+        if (g_lwinCombo) {
+            if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+                SendInput "{Esc}"
+        }
+        return
+    }
+    ; 兜底（UIA 失败时）：物理 Win 还按着，先补 LWin up 释放，再发 Ctrl+Esc 打开开始菜单（否则是 Win+Ctrl+Esc 无效）
     g_lwinInjecting := true
     SendInput "{Blind}{LWin up}{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
     g_lwinInjecting := false
     ; 菜单弹出后恢复 AHK 逻辑 Win 按下状态：否则慢按 Win+空格 时 #Space 热键不触发，空格会被输入到搜索框。
     ; 用定时器而不是 Sleep：避免这期间物理松手被 g_lwinInjecting 吞掉导致状态卡住。
     SetTimer(OnLWinLongHoldRestore, -30)
+}
+
+; 通过 UIA 调用任务栏「开始」按钮的 Invoke 打开开始菜单/搜索面板。
+; ★ 不注入任何键盘事件：系统和 AHK 的 Win 状态全程保持按下，不会出现临时释放 Win 的空窗期
+;   （空窗期里按组合键：字母会被输入到搜索框，或 Win+F 掉成系统原生反馈中心）。
+OpenStartMenuViaUIA() {
+    pTray := 0, pCond := 0, pElem := 0, pPat := 0, bstr := 0
+    try {
+        pUIA := SkUIACreate()
+        if !pUIA
+            return false
+        trayHwnd := DllCall("FindWindowW", "wstr", "Shell_TrayWnd", "ptr", 0, "ptr")
+        if !trayHwnd
+            return false
+        ; IUIAutomation::ElementFromHandle（vtable 6）
+        hr6 := DllCall(SkVtbl(pUIA, 6), "ptr", pUIA, "ptr", trayHwnd, "ptr*", &pTray, "int")
+        if (hr6 != 0 || !pTray)
+            return false
+        bstr := DllCall("oleaut32\SysAllocString", "wstr", "Start", "ptr")
+        v := Buffer(24, 0)
+        NumPut("ushort", 8, v, 0)        ; VT_BSTR
+        NumPut("ptr", bstr, v, 8)
+        ; IUIAutomation::CreatePropertyCondition（vtable 23），UIA_ClassNamePropertyId = 30012
+        hrCond := DllCall(SkVtbl(pUIA, 23), "ptr", pUIA, "int", 30012, "ptr", v, "ptr*", &pCond, "int")
+        if (hrCond != 0 || !pCond)
+            return false
+        ; IUIAutomationElement::FindFirst（vtable 5），TreeScope_Descendants = 4
+        hr5 := DllCall(SkVtbl(pTray, 5), "ptr", pTray, "int", 4, "ptr", pCond, "ptr*", &pElem, "int")
+        if (hr5 != 0 || !pElem)
+            return false
+        ; IUIAutomationElement::GetCurrentPattern（vtable 16），UIA_InvokePatternId = 10000
+        hr16 := DllCall(SkVtbl(pElem, 16), "ptr", pElem, "int", 10000, "ptr*", &pPat, "int")
+        if (hr16 != 0 || !pPat)
+            return false
+        ; IUIAutomationInvokePattern::Invoke（vtable 3）
+        hr := DllCall(SkVtbl(pPat, 3), "ptr", pPat, "int")
+        return (hr = 0)
+    } catch {
+        return false
+    } finally {
+        if pPat
+            DllCall(SkVtbl(pPat, 2), "ptr", pPat, "int")
+        if pElem
+            DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")
+        if pCond
+            DllCall(SkVtbl(pCond, 2), "ptr", pCond, "int")
+        if pTray
+            DllCall(SkVtbl(pTray, 2), "ptr", pTray, "int")
+        if bstr
+            DllCall("oleaut32\SysFreeString", "ptr", bstr)
+    }
 }
 
 OnLWinLongHoldRestore() {
