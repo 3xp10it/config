@@ -356,8 +356,21 @@ RunAsyncWorker(fn, key) {
 }
 
 MarkWinCombo(fn) {
-    global g_lwinCombo
+    global g_lwinCombo, g_lwinLongOpened, g_lwinStartOpen
     g_lwinCombo := true
+    ; 左Win 按住超过 130ms 时定时器已经弹出了开始菜单/搜索面板；
+    ; 若用户其实是慢按组合键（如按住 Win 稍久再按空格），先关掉面板并清标志，
+    ; 否则目标窗口会被面板挡住、松手时还会再弹一次。
+    if (g_lwinLongOpened || g_lwinStartOpen || IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))) {
+        g_lwinLongOpened := false
+        g_lwinStartOpen := false
+        Loop 3 {
+            if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+                break
+            SendInput "{Esc}"
+            Sleep 40
+        }
+    }
     fn.Call()
 }
 
@@ -574,6 +587,16 @@ OnLWinLongHold() {
     g_lwinInjecting := true
     SendInput "{Blind}{LWin up}{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
     g_lwinInjecting := false
+    ; 菜单弹出后恢复 AHK 逻辑 Win 按下状态：否则慢按 Win+空格 时 #Space 热键不触发，空格会被输入到搜索框。
+    ; 用定时器而不是 Sleep：避免这期间物理松手被 g_lwinInjecting 吞掉导致状态卡住。
+    SetTimer(OnLWinLongHoldRestore, -30)
+}
+
+OnLWinLongHoldRestore() {
+    global g_lwinHeld, g_lwinLongOpened
+    if (!g_lwinHeld || !g_lwinLongOpened)
+        return          ; 期间已经松手或触发了组合键
+    SendInput "{Blind}{LWin down}"
 }
 
 $*LWin Up:: {
