@@ -373,6 +373,7 @@ RunAsyncWorker(fn, key) {
 #g::switchToChrome
 #^g::switchToUseChrome
 #^e::open_tbjl_bat
+#^d::switchToShortDrama                        ; Win+Ctrl+D = 切到/打开 短剧播放器
 #w::switchToWechat
 #^b::switchToryij
 #f::RunAsync(switchToTHS, "ths")                ; 异步派发：热键线程立刻返回，不长时间占住钩子
@@ -2581,6 +2582,38 @@ switchToZNZ() {
             WinSetAlwaysOnTop(true, "ahk_id " znz_hwnd)
         }
     }
+}
+
+switchToShortDrama() {
+    exe := "短剧播放器.exe"
+    path := "D:\Program Files\guo-v1.2.27-windows-amd64\短剧播放器.exe"
+    if !ProcessExist(exe) {
+        Run(Chr(34) path Chr(34))
+        return
+    }
+    ; 进程在跑：找可见、有标题且面积最大的窗口当主窗口
+    best := 0, bestArea := -1
+    for hwnd in WinGetList("ahk_exe " exe) {
+        if !DllCall("IsWindowVisible", "Ptr", hwnd)
+            continue
+        try {
+            if (WinGetTitle("ahk_id " hwnd) = "")
+                continue
+            WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+            area := ww * wh
+            if (area > bestArea) {
+                bestArea := area
+                best := hwnd
+            }
+        }
+    }
+    if (!best) {
+        Run(Chr(34) path Chr(34))
+        return
+    }
+    if (WinGetMinMax("ahk_id " best) = -1)
+        WinRestore("ahk_id " best)
+    FastActivate(best)
 }
 
 switchToTL50() {
