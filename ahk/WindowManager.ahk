@@ -596,7 +596,8 @@ OnLWinLongHoldRestore() {
     global g_lwinHeld, g_lwinLongOpened
     if (!g_lwinHeld || !g_lwinLongOpened)
         return          ; 期间已经松手或触发了组合键
-    SendInput "{Blind}{LWin down}"
+    ; 末尾补 F13：让系统认为这轮 Win 按下期间按过别的键，松手时不会把已弹出的开始菜单当成 Win 点击切掉。
+    SendInput "{Blind}{LWin down}{F13}"
 }
 
 $*LWin Up:: {
