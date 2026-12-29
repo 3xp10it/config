@@ -374,6 +374,7 @@ RunAsyncWorker(fn, key) {
 #^g::switchToUseChrome
 #^e::open_tbjl_bat
 #^d::switchToShortDrama                        ; Win+Ctrl+D = 切到/打开 短剧播放器
+#^x::switchToThunder                           ; Win+Ctrl+X = 切到/打开 迅雷
 #w::switchToWechat
 #^b::switchToryij
 #f::RunAsync(switchToTHS, "ths")                ; 异步派发：热键线程立刻返回，不长时间占住钩子
@@ -2584,14 +2585,12 @@ switchToZNZ() {
     }
 }
 
-switchToShortDrama() {
-    exe := "短剧播放器.exe"
-    path := "D:\Program Files\guo-v1.2.27-windows-amd64\短剧播放器.exe"
+; 通用：进程没跑就启动 path；在跑就切到它可见、有标题且面积最大的主窗口
+SwitchOrRunApp(exe, path) {
     if !ProcessExist(exe) {
         Run(Chr(34) path Chr(34))
         return
     }
-    ; 进程在跑：找可见、有标题且面积最大的窗口当主窗口
     best := 0, bestArea := -1
     for hwnd in WinGetList("ahk_exe " exe) {
         if !DllCall("IsWindowVisible", "Ptr", hwnd)
@@ -2614,6 +2613,14 @@ switchToShortDrama() {
     if (WinGetMinMax("ahk_id " best) = -1)
         WinRestore("ahk_id " best)
     FastActivate(best)
+}
+
+switchToShortDrama() {
+    SwitchOrRunApp("短剧播放器.exe", "D:\Program Files\guo-v1.2.27-windows-amd64\短剧播放器.exe")
+}
+
+switchToThunder() {
+    SwitchOrRunApp("Thunder.exe", "D:\Program Files\Thunder Network\Thunder\Program\Thunder.exe")
 }
 
 switchToTL50() {
