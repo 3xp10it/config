@@ -355,6 +355,12 @@ RunAsyncWorker(fn, key) {
     }
 }
 
+MarkWinCombo(fn) {
+    global g_lwinCombo
+    g_lwinCombo := true
+    fn.Call()
+}
+
 ; ============================================================
 ; 窗口管理热键定义
 ; ============================================================
@@ -370,30 +376,30 @@ RunAsyncWorker(fn, key) {
 +Backspace::SendInput("{Delete}")
 
 ; ----- 应用程序快速切换热键 -----
-#g::switchToChrome
-#^g::switchToUseChrome
-#^e::open_tbjl_bat
-#^d::switchToShortDrama                        ; Win+Ctrl+D = 切到/打开 短剧播放器
-#^x::switchToThunder                           ; Win+Ctrl+X = 切到/打开 迅雷
-#w::switchToWechat
-#^b::switchToryij
-#f::RunAsync(switchToTHS, "ths")                ; 异步派发：热键线程立刻返回，不长时间占住钩子
-#^r::openRiLi
-#^f::tide
-#a::RunAsync(ActivateWorkBuddy)                 ; Win+A = 切回 WorkBuddy（原 Win+Esc，2026-12-29 改）
-#c::switchToTL50
-#s::switchTorealnews
-#^t::moveRealnews
-#t::switchToGBJC
-#x::switchToXIADAN
-#z::minimize_current_window
-#q::set_current_window_to_top
-#^w::ths_fenxi
-#Space::switchToZNZ                             ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
-#3::open_moniqi
-#1::RunAsync(switch_ths_to_paiban, "paiban")
-#2::RunAsync(switch_ths_to_fupan, "fupan")
-#^s::ths_xiadie_yujin_confirm
+#g::MarkWinCombo(() => switchToChrome)
+#^g::MarkWinCombo(() => switchToUseChrome)
+#^e::MarkWinCombo(() => open_tbjl_bat)
+#^d::MarkWinCombo(() => switchToShortDrama) ; Win+Ctrl+D = 切到/打开 短剧播放器
+#^x::MarkWinCombo(() => switchToThunder) ; Win+Ctrl+X = 切到/打开 迅雷
+#w::MarkWinCombo(() => switchToWechat)
+#^b::MarkWinCombo(() => switchToryij)
+#f::MarkWinCombo(() => RunAsync(switchToTHS, "ths")) ; 异步派发：热键线程立刻返回，不长时间占住钩子
+#^r::MarkWinCombo(() => openRiLi)
+#^f::MarkWinCombo(() => tide)
+#a::MarkWinCombo(() => RunAsync(ActivateWorkBuddy)) ; Win+A = 切回 WorkBuddy（原 Win+Esc，2026-12-29 改）
+#c::MarkWinCombo(() => switchToTL50)
+#s::MarkWinCombo(() => switchTorealnews)
+#^t::MarkWinCombo(() => moveRealnews)
+#t::MarkWinCombo(() => switchToGBJC)
+#x::MarkWinCombo(() => switchToXIADAN)
+#z::MarkWinCombo(() => minimize_current_window)
+#q::MarkWinCombo(() => set_current_window_to_top)
+#^w::MarkWinCombo(() => ths_fenxi)
+#Space::MarkWinCombo(() => switchToZNZ) ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
+#3::MarkWinCombo(() => open_moniqi)
+#1::MarkWinCombo(() => RunAsync(switch_ths_to_paiban, "paiban"))
+#2::MarkWinCombo(() => RunAsync(switch_ths_to_fupan, "fupan"))
+#^s::MarkWinCombo(() => ths_xiadie_yujin_confirm)
 
 ; ============================================================
 ; ★ f 键补救：手快时「f 先到、Win 后到」也要触发 #f
@@ -491,7 +497,7 @@ $*LWin:: {
 ;   物理左 Win 的按下/松开都原样放行给系统（~*LWin 放行按下，不拦松开），
 ;   只在按下时补一次 F13 轻敲：系统认为按住 Win 期间按过别的键，松手就不会弹开始菜单。
 ;     · 轻点（≤150ms，期间没按别的键） = 松开时补发 LShift 轻敲，切换中英文输入法
-;     · 长按（>150ms，期间没按别的键）= 松开时打开系统开始菜单（显式发 Ctrl+Esc）
+;     · 长按（按住到 150ms，期间没按别的键）= 不用等松开，立刻自动弹出系统开始菜单
 ;     · 左Win + 其他键                  = 普通 Win 组合键照常（F13 已抑制松手弹菜单）
 ;     · 左Win + D                       = 弹 Listary（#d 里注入 LWin up 后发 ^!j）
 ;     · 左Win + F                       = 切回同花顺 switchToTHS
@@ -507,6 +513,10 @@ g_lwinHeld := false        ; 物理左Win是否正按着（Win+D 热键条件用
 g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary
 g_lwinSwallowed := false   ; 本次左 Win 按下被 #HotIf g_winFPending 的 $*LWin 吞掉，松开放空
 g_lwinStartOpen := false   ; 按下左Win时开始菜单是否已经开着
+g_lwinLongOpened := false  ; 本次长按是否已经由 150ms 定时器自动弹出了开始菜单
+g_lwinInjecting := false   ; 正在补发 LWin up 等按键：忽略自己注入触发的 $*LWin Up
+g_lwinPriorAtDown := ""    ; 按下左Win前的 A_PriorKey（用于判断按住期间是否又按过别的键）
+g_lwinCombo := false       ; 本次左Win按住期间触发过 Win 组合热键（长按定时器不弹菜单）
 
 IsStartLikeWindow(h) {
     buf := Buffer(512, 0)
@@ -520,20 +530,56 @@ IsStartLikeWindow(h) {
 }
 
 ~*LWin:: {
-    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen
-    if (g_lwinSwallowed || g_lwinHeld)   ; 长按时的按键自动重复：只认第一次按下，不重置计时
+    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, g_lwinPriorAtDown, LWIN_TAP_MAX_MS
+    if (g_lwinSwallowed || g_lwinHeld || g_lwinInjecting)   ; 长按自动重复/自己注入：忽略
         return
     g_lwinHeld := true
     g_lwinDownTick := A_TickCount
+    g_lwinPriorAtDown := A_PriorKey
+    g_lwinLongOpened := false
+    g_lwinCombo := false
     g_lwinStartOpen := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     if (g_lwinStartOpen)
         return                       ; 开始菜单开着：不注入 F13，原生 Win 点击会关闭菜单
     ; F13 是无绑定功能键：让系统认为按住 Win 期间按过别的键，松手不弹开始菜单
     SendInput "{Blind}{F13}"
+    ; 按住到 150ms 还没松开（且期间没按别的键）就自动弹开始菜单，不用等松开
+    SetTimer(OnLWinLongHold, -LWIN_TAP_MAX_MS)
+}
+
+AnyOtherKeyDown() {
+    ; 按住左Win期间是否还有别的键按着（组合键判定；排除左Win 0x5B 和注入的 F13 0x7C）
+    Loop 254 {
+        vk := A_Index
+        if (vk = 0x5B || vk = 0x7C)
+            continue
+        if ((DllCall("GetAsyncKeyState", "Int", vk, "Short") >> 15) & 1)
+            return true
+    }
+    return false
+}
+
+OnLWinLongHold() {
+    global g_lwinHeld, g_lwinLongOpened, g_lwinStartOpen, g_lwinListaryFired, g_lwinSwallowed, g_lwinPriorAtDown, g_lwinCombo
+    if (!g_lwinHeld || g_lwinLongOpened || g_lwinStartOpen || g_lwinListaryFired || g_lwinSwallowed || g_lwinCombo)
+        return
+    ; 期间按过别的键 = 组合键，不弹开始菜单（按住中看 AsyncKeyState；已松开的看 A_PriorKey 是否变化）
+    pk := A_PriorKey
+    if (pk != "" && pk != "LWin" && pk != g_lwinPriorAtDown)
+        return
+    if AnyOtherKeyDown()
+        return
+    g_lwinLongOpened := true
+    ; 物理 Win 还按着：先补 LWin up 释放，再发 Ctrl+Esc 打开开始菜单（否则是 Win+Ctrl+Esc 无效）
+    g_lwinInjecting := true
+    SendInput "{Blind}{LWin up}{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+    g_lwinInjecting := false
 }
 
 $*LWin Up:: {
-    global g_lwinDownTick, g_lwinHeld, g_lwinListaryFired, g_lwinSwallowed, g_lwinStartOpen, LWIN_TAP_MAX_MS
+    global g_lwinDownTick, g_lwinHeld, g_lwinListaryFired, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, LWIN_TAP_MAX_MS
+    if (g_lwinInjecting)
+        return
     if (g_lwinSwallowed) {
         g_lwinSwallowed := false
         g_lwinHeld := false
@@ -544,6 +590,15 @@ $*LWin Up:: {
         g_lwinHeld := false
         return
     }
+    if (g_lwinLongOpened) {          ; 长按定时器已经弹出了开始菜单：松手不做任何补发
+        g_lwinLongOpened := false
+        g_lwinHeld := false
+        ; 长按自动重复的 Win 按下可能让系统在松手时把菜单又切回去；稍等确认菜单还在，不在就补开
+        Sleep 60
+        if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+            SendInput "{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+        return
+    }
     g_lwinHeld := false
     startOpen := g_lwinStartOpen
     g_lwinStartOpen := false
@@ -552,23 +607,11 @@ $*LWin Up:: {
     dur := A_TickCount - g_lwinDownTick
     if (dur < 0 || dur > 3000)
         dur := 0
-    ; 期间没按过别的键（纯左Win 单按）才分流：轻点切输入法，长按打开开始菜单
-    if (A_PriorKey = "LWin") {
-        if (dur <= LWIN_TAP_MAX_MS) {
-            SendInput "{Blind}{LShift down}"
-            Sleep 40
-            SendInput "{Blind}{LShift up}"
-        } else {
-            ; 长按打开开始菜单：物理键盘长按时系统可能自动重复 Win 按下事件，导致原生松手菜单
-            ; 已经弹出来；也可能被 F13 抑制没弹。等一小会儿看前台：已经弹了就不动，没弹再显式开。
-            Sleep 80
-            if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")) {
-                ; 先补发 LWin up 释放物理 Win，否则系统仍认为 Win 按着，Ctrl+Esc 会变成 Win+Ctrl+Esc 无效
-                SendInput "{Blind}{LWin up}"
-                Sleep 40
-                SendInput "{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
-            }
-        }
+    ; 期间没按过别的键且是轻点：补发 LShift 轻敲切换中英文输入法
+    if (A_PriorKey = "LWin" && dur <= LWIN_TAP_MAX_MS) {
+        SendInput "{Blind}{LShift down}"
+        Sleep 40
+        SendInput "{Blind}{LShift up}"
     }
 }
 
@@ -663,10 +706,11 @@ $*RWin Up::{
 ; ★ 2026-12-29：条件用 g_lwinHeld（~*LWin / $*LWin Up 维护；按下时已补 F13，松手不弹菜单）。
 #HotIf g_lwinHeld
 #d:: {
-    global g_lwinHeld, g_lwinListaryFired
+    global g_lwinHeld, g_lwinListaryFired, g_lwinCombo
     ; 必须是左 Win 按住（右 Win+D 不拦截，交给系统原生显示桌面）
     if (!g_lwinHeld)
         return
+    g_lwinCombo := true
     g_lwinListaryFired := true
     ; 松开 Win（让 Listary 收到 ^!j）；按下时已补过 F13，松手不会弹开始菜单
     SendInput "{Blind}{LWin up}"
@@ -711,7 +755,7 @@ ActivateWorkBuddy() {
 ; ----- 窗口位置控制热键 -----
 ^+h::move_current_window_to_left
 ^+l::move_current_window_to_right
-#+f::fullscreen_current_window
+#+f::MarkWinCombo(() => fullscreen_current_window)
 
 ; ============================================================
 ; Ctrl+J / Ctrl+K → 下 / 上 方向键；Ctrl+H / Ctrl+L → 左 / 右 方向键
