@@ -466,73 +466,45 @@ $*LWin:: {
 
 
 ; ============================================================
-; Win 键分工总览（2026-12-23 版，改 Win 相关热键前先看这里）
-;   左Win（物理 LWin）：
-;     · 单按（不搭配其他键，按住 ≤ LWIN_TAP_MAX_MS=200ms） = 切换中英文输入法（补发 LShift 轻敲，不弹开始菜单）
-;     · 单按但长按（按住 > 200ms 才松开） = 什么都不做（不切输入法、不弹开始菜单；补 F13 后补 LWin up）
-;     · 连按两次（第一次松开→第二次按下 ≤ LWIN_DOUBLE_MS，默认 400ms）
-;                                        = 弹开始菜单：第一次单按照常切输入法；
-;                                          第二次松开时只补 Win up（系统原生弹菜单），
-;                                          再补 LShift 切回输入法（2 种输入法切两次=没切）
-;                                          （第二次按住 > 200ms 或期间按过别的键不算连按）
-;     · 开始菜单开着时单按               = 原生关闭开始菜单（只补发 LWin up，不切输入法）
-;     · 左Win + 其他键                   = 普通 Win 组合键照常（先补 F13 防松手弹开始菜单）
-;     · 左Win + D                        = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
-;     · 左Win + F                        = 切回同花顺 switchToTHS
-;                                          （裸 f 后 60ms 内再按左 Win 也补救触发，仅左 Win）
+; Win 键分工总览（2026-12-29 简化版，改 Win 相关热键前先看这里）
+;   左Win（物理 LWin）：按下/松开都放行给系统，按下时补 F13 抑制松手弹开始菜单
+;     · 单按（不搭配其他键，按住 ≤ LWIN_TAP_MAX_MS=200ms） = 切换中英文输入法（松开时补发 LShift 轻敲）
+;     · 长按（按住 > 200ms 才松开） = 什么都不做（不切输入法、不弹开始菜单）
+;     · 开始菜单开着时单按       = 原生关闭开始菜单（不切输入法）
+;     · 左Win + 其他键           = 普通 Win 组合键照常
+;     · 左Win + D                = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
+;     · 左Win + F                = 切回同花顺 switchToTHS
+;                                  （裸 f 后 60ms 内再按左 Win 也补救触发，仅左 Win）
 ;   右Win（物理 RWin）：
-;     · 单按                             = 发 Esc（F13 抑制菜单 → RWin up → Esc）；长按无功能
-;     · 右Win + 其他键                   = 原生 Win 组合键照常
-;     · 右Win + D                        = 原生 显示桌面/恢复（#d 只在 g_lwinHeld 时生效，不拦截）
+;     · 单按                     = 发 Esc（F13 抑制菜单 → RWin up → Esc）；长按无功能
+;     · 右Win + 其他键           = 原生 Win 组合键照常
+;     · 右Win + D                = 原生 显示桌面/恢复（#d 只在 g_lwinHeld 时生效，不拦截）
 ;   其他 #X 热键左右 Win 通用（AHK 的 # 不分左右）。
-;   ★ 2026-12-23：左 Alt 不再拦截（恢复原生，Alt+1/2/3 等组合键在 xiadan 等程序里照常）；
-;     开始菜单改由「连按两次左 Win」弹出（原「单按左 Alt」方案已删除，含 tl50 特殊处理）。
+;   ★ 开始菜单用系统原生 Ctrl+Esc（不再用双击左 Win；原「单按左 Alt」也已删除）。
 ; ============================================================
 
 
 ; ============================================================
-; 左Win 单按 = 切换中英文输入法（原 Startup\WinKeyIME.ahk 合并进来）
-;   原理：轻点一下左 Shift（对应 微软五笔/微软拼音 里勾选的「Shift」中/英文切换）
-;   · 2026-12-29：最终方案 = ~*LWin（放行按下）+ 自装低级键盘钩子（拦下松开）+ $*LWin Up（处理松开）：
-;     - 按下用 ~*LWin 放行给系统：AHK 钩子在物理 Win down 时就记下 Win 按下，#f 等 # 热键在 f
-;       到达时立刻匹配，不依赖注入时序（主线程卡顿下 Win+F 也不会漏给系统弹「反馈中心」）；
-;       ★ 不能像旧写法那样用 $*LWin 吞掉按下再注入 Win down：注入发生在主线程热键处理里，
-;       卡顿时晚于 f 到达 -> #f 匹配不上 -> f 漏给系统 -> 弹反馈中心。
-;     - ★ AHK 的怪癖：同一键的按下热键带 ~（放行）时，$*LWin Up 不再抑制物理松开（实测 30/30
-;       漏给系统）-> 单按直接弹开始菜单、连按两次弹出后马上收回。所以物理松开改由自装低级键盘
-;       钩子（LowLevelLWinProc）拦下：先 CallNextHookEx 让 AHK 看到并触发 $*LWin Up，再返回 1
-;       把物理松开挡在系统之外，由 $*LWin Up 按情况补发 LShift / F13 / LWin up。
-;     - 只留 $*LWin Up、不定义按下热键也不行：实测那样 AHK 会把物理 Win down 也吞掉，系统收不到
-;       Win 按下，#f 匹配不上（f 漏给前台窗口），连按两次补 Win up 也弹不出开始菜单。
-;     - 按下时刻/是否按住由自装低级键盘钩子记录到 g_lwinDownTick / g_lwinHeld（只观察按下；
-;       自己注入的按键用 g_lwinInjecting 排除），用于判断点按(≤200ms)/长按(>200ms) 和连按两次间隔。
-;       ★ 为什么不用 InputHook / GetKeyState 轮询：实测本脚本里 InputHook 收不到任何按键回调；
-;       GetKeyState("LWin","P") 看不到测试脚本注入的 Win 按下，且主线程卡顿时会滞后。
-;       ★ 钩子必须保持/重新装到钩子链最前（ReinstallLWinHook）：脚本里任何一次 SendInput 之后
-;       AHK 会把自己的钩子重装到链首，把事件吞掉后我们的钩子就看不到了。
-;   · 松开时若期间没按过别的键（纯单按）：
-;     - 按住 ≤ LWIN_TAP_MAX_MS（200ms）：补发一次 LShift 轻敲（切中英文；系统认为按过别的键 ->
-;       不弹开始菜单），再补发 Win 松开
-;     - 按住 > LWIN_TAP_MAX_MS（长按）：不切输入法，补 F13 轻敲（防弹开始菜单）再补发 Win 松开
-;   · 按住期间按过别的键（组合键）/ 开始菜单本来开着：
-;     补 F13 后补发 Win 松开，按普通 Win 键处理（开始菜单开着时只补 Win 松开就是原生关闭）
-;   · 连按两次左 Win 弹开始菜单（2026-12-23）：
-;     第一次单按照常切输入法，松开时记下时刻 g_lwinLastTapUpTick；
-;     若 LWIN_DOUBLE_MS 内第二次按下（按自装低级键盘钩子记录的 g_lwinDownTick 判定）且这次也是纯点按：
-;     松开时只补 {Blind}{LWin up} 让系统原生弹出开始菜单（不能再注入一次 Win 点击，否则
-;     菜单弹出后又被切回去），再补 LShift 轻敲把第一次切过去的输入法切回（切两次=没切）。
-;   · 注意：上面 #HotIf g_winFPending 里的 $*LWin（f→Win 补救）会把按下整个吞掉，
-;     它置 g_lwinSwallowed，松开时靠这个标记直接放空、不补发任何键
+; 左Win 设计（2026-12-29 简化版：删掉自装键盘钩子）
+;   物理左 Win 的按下/松开都原样放行给系统（~*LWin 放行按下，不拦松开），
+;   只在按下时补一次 F13 轻敲：系统认为按住 Win 期间按过别的键，松手就不会弹开始菜单。
+;     · 单按（≤200ms，期间没按别的键） = 松开时补发 LShift 轻敲，切换中英文输入法
+;     · 长按（>200ms）                  = 不切输入法、不弹开始菜单
+;     · 左Win + 其他键                  = 普通 Win 组合键照常（F13 已抑制松手弹菜单）
+;     · 左Win + D                       = 弹 Listary（#d 里注入 LWin up 后发 ^!j）
+;     · 左Win + F                       = 切回同花顺 switchToTHS
+;     · 开始菜单开着时单按左 Win        = 原生关闭开始菜单，不切输入法
+;   开始菜单改用系统原生 Ctrl+Esc（不再用双击左 Win）。
+;   ★ 注意：f→Win 补救的 $*LWin（#HotIf g_winFPending）吞掉按下时置 g_lwinSwallowed，
+;     松开时直接放空。
 ; ============================================================
 
 LWIN_TAP_MAX_MS := 200     ; 左Win 单按（切输入法）最长按住时长；超过按「长按」处理：不切输入法
-LWIN_DOUBLE_MS := 400      ; 连按两次左 Win 弹开始菜单的最大间隔（第一次松开 → 第二次按下，ms）
 g_lwinDownTick := 0
-g_lwinHeld := false        ; 物理左Win是否正按着（自装低级键盘钩子维护；Win+D 热键条件用）
-g_lwinInjecting := false   ; 正在补发按键中（避免自己的注入再触发本热键）
-g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary（弹出后松开不再补发任何键）
-g_lwinLastTapUpTick := 0   ; 上一次「单按切输入法」的松开时刻（A_TickCount），用于连按两次判定
-g_lwinSwallowed := false   ; 本次左 Win 按下被 #HotIf g_winFPending 的 $*LWin 吞掉（f→Win 补救），松开放空
+g_lwinHeld := false        ; 物理左Win是否正按着（Win+D 热键条件用）
+g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary
+g_lwinSwallowed := false   ; 本次左 Win 按下被 #HotIf g_winFPending 的 $*LWin 吞掉，松开放空
+g_lwinStartOpen := false   ; 按下左Win时开始菜单是否已经开着
 
 IsStartLikeWindow(h) {
     buf := Buffer(512, 0)
@@ -545,150 +517,46 @@ IsStartLikeWindow(h) {
     return (ttl = "开始" || ttl = "搜索" || ttl = "Start" || ttl = "Search")
 }
 
-; 记录左 Win 按下时刻/按住状态，并在松开时拦下物理 Win up（见上方说明）。
-; 其他按键原样 CallNextHookEx 放行。
-g_lwinHookProc := CallbackCreate(LowLevelLWinProc, "F", 3)
-g_lwinHookHandle := DllCall("SetWindowsHookExW", "Int", 13, "Ptr", g_lwinHookProc, "Ptr", DllCall("GetModuleHandleW", "Ptr", 0, "Ptr"), "UInt", 0, "Ptr")
-
-; ★ 重新安装自装低级键盘钩子（Unhook + SetHook），把它挪回钩子链最前面。
-;   实测：脚本里任何一次 SendInput（AHK 默认 Send 模式也是 SendInput）之后，AHK 会把自己的
-;   键盘钩子重新装到链首；钩子被压到后面时事件可能被 AHK 钩子先吞掉（看不全按下/松开）。
-;   所以：各热键里发完键后调用一次，把钩子挪回链首。不再用常驻定时器空转。
-ReinstallLWinHook() {
-    global g_lwinHookProc, g_lwinHookHandle
-    if (g_lwinHookHandle)
-        DllCall("UnhookWindowsHookEx", "Ptr", g_lwinHookHandle)
-    g_lwinHookHandle := DllCall("SetWindowsHookExW", "Int", 13, "Ptr", g_lwinHookProc, "Ptr", DllCall("GetModuleHandleW", "Ptr", 0, "Ptr"), "UInt", 0, "Ptr")
+~*LWin:: {
+    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen
+    if (g_lwinSwallowed)
+        return
+    g_lwinHeld := true
+    g_lwinDownTick := A_TickCount
+    g_lwinStartOpen := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+    if (g_lwinStartOpen)
+        return                       ; 开始菜单开着：不注入 F13，原生 Win 点击会关闭菜单
+    ; F13 是无绑定功能键：让系统认为按住 Win 期间按过别的键，松手不弹开始菜单
+    SendInput "{Blind}{F13}"
 }
 
-LowLevelLWinProc(nCode, wParam, lParam) {
-    global g_lwinHeld, g_lwinDownTick, g_lwinListaryFired, g_lwinHookHandle, g_lwinInjecting
-    if (nCode >= 0 && NumGet(lParam, 0, "UInt") = 0x5B) {
-        if (wParam = 0x100) {
-            ; 左 Win 按下：只观察记录（自己注入的按下不算），事件原样放行
-            if (!g_lwinHeld && !g_lwinListaryFired && !g_lwinInjecting) {
-                g_lwinHeld := true
-                g_lwinDownTick := A_TickCount
-            }
-        } else if (wParam = 0x101 && !g_lwinInjecting) {
-            ; ★ 左 Win 松开（不是本脚本自己注入的）：先 CallNextHookEx 让 AHK 看到并触发 $*LWin Up
-            ;   热键，然后返回 1 把物理松开挡在系统之外。
-            ;   原因：有 ~*LWin 放行按下热键时，AHK 的 $*LWin Up 不会抑制物理松开（实测 30/30 漏给
-            ;   系统 -> 单按直接弹开始菜单）。物理 down 已经放行给系统（#f 等热键正常匹配），
-            ;   松开由这里拦下，再由 $*LWin Up 按情况补发 LShift/F13/LWin up。
-            DllCall("CallNextHookEx", "Ptr", g_lwinHookHandle, "Int", nCode, "Ptr", wParam, "Ptr", lParam, "Ptr")
-            return 1
-        }
-    }
-    return DllCall("CallNextHookEx", "Ptr", g_lwinHookHandle, "Int", nCode, "Ptr", wParam, "Ptr", lParam, "Ptr")
-}
-
-; 左 Win 按下热键：只为让 AHK 把物理 Win down 放行给系统（~ 前缀）并让 AHK 记录 Win 处于按下状态，
-; 这样 Win+F 等 # 组合热键在 f 到达时立刻能匹配（不依赖注入时序，主线程卡顿时也不会漏给系统）。
-; ★ 注意：绝不能在这里 SendInput / SendEvent 注入 Win down（旧写法那样会把 Win 按下吞掉再注入，
-;   卡顿时注入晚于 f 到达 -> #f 漏掉 -> 系统弹反馈中心）。这里只确保钩子在前，事件原样通过。
-~*LWin::{
-    ReinstallLWinHook()
-}
-
-$*LWin Up::{
-    global g_lwinDownTick, g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
-    global g_lwinLastTapUpTick, LWIN_DOUBLE_MS, LWIN_TAP_MAX_MS, g_lwinSwallowed
-    ; 按下被 #HotIf g_winFPending 的 $*LWin 吞掉了（f→Win 补救）：系统没看到 Win 按下，松开也放空
+$*LWin Up:: {
+    global g_lwinDownTick, g_lwinHeld, g_lwinListaryFired, g_lwinSwallowed, g_lwinStartOpen, LWIN_TAP_MAX_MS
     if (g_lwinSwallowed) {
         g_lwinSwallowed := false
         g_lwinHeld := false
         return
     }
-    ; 本次按住已通过 Win+D 弹出 Listary：热键里已补发 {Blind}{LWin up} 且未按回，
-    ; 这里再补任何键会造成多余 Win 点击 -> 弹开始菜单 + Listary 消失。什么都不补发。
     if (g_lwinListaryFired) {
         g_lwinListaryFired := false
-        g_lwinLastTapUpTick := 0
         g_lwinHeld := false
         return
     }
-    if (g_lwinInjecting)
-        return
     g_lwinHeld := false
-    g_lwinInjecting := true
-    ; 本次按住时长（自装低级键盘钩子记录的按下时刻；异常值按 0 当点按处理）
+    startOpen := g_lwinStartOpen
+    g_lwinStartOpen := false
+    if (startOpen)
+        return
     dur := A_TickCount - g_lwinDownTick
     if (dur < 0 || dur > 3000)
         dur := 0
-    pureTap := (A_PriorKey = "LWin")
-    ; 开始菜单本来开着 -> 当普通 Win 点击：只补发松开，原生关闭开始菜单（不切输入法）
-    if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")) {
-        SendInput "{Blind}{LWin up}"
-        ReinstallLWinHook()
-        g_lwinInjecting := false
-        g_lwinLastTapUpTick := 0
-        return
-    }
-    ; 组合键（按住期间按过别的键：A_PriorKey 不是 LWin）-> 普通 Win 组合键
-    if (!pureTap) {
-        ; ★ 2026-12-22：组合键松开也要先 F13 轻敲（和右 Win 单按分支同一招）。
-        ;   原来这里只补裸 LWin up：物理 Win down + 这里补的 LWin up
-        ;   凑成一次完整 Win 点击 -> Win+F / Win+C 等组合键松开后开始菜单弹出来。
-        ;   F13 是无绑定功能键，让系统认为「期间按过别的键」，松开 Win 就不弹菜单，
-        ;   且组合键本身（按 Win 期间按下的那个键）已经生效，不受影响。
-        ; ★ 2026-12-29：F13 两次 Sleep 从 40ms 缩到 5ms：这个分支在 Win 松开时同步执行，
-        ;   原来 ~90ms 的注入耗时偶尔会把 Win+F 等组合键的切换/激活拖慢约 100ms（偶发「卡一下」）。
-        ;   实测 5ms 仍能可靠让系统认为期间按过别的键（Win+F/Win+A/Win+Space/Win+D 均不弹开始菜单）。
-        SendInput "{Blind}{F13 down}"
-        Sleep 5
-        SendInput "{Blind}{F13 up}"
-        Sleep 5
-        SendInput "{Blind}{LWin up}"
-        ReinstallLWinHook()
-        g_lwinInjecting := false
-        g_lwinLastTapUpTick := 0
-        return
-    }
-    ; 长按单按（按住 > LWIN_TAP_MAX_MS）：不切输入法、不弹开始菜单。
-    ; 仍必须补 F13 轻敲再补 LWin up：否则放行的物理 Win down + 这里的 LWin up
-    ; 凑成一次完整 Win 点击 -> 松手弹开始菜单。
-    if (dur > LWIN_TAP_MAX_MS) {
-        SendInput "{Blind}{F13 down}"
-        Sleep 40
-        SendInput "{Blind}{F13 up}"
-        Sleep 40
-        SendInput "{Blind}{LWin up}"
-        ReinstallLWinHook()
-        g_lwinInjecting := false
-        g_lwinLastTapUpTick := 0
-        return
-    }
-    ; 连按第二下：第一次松开后 LWIN_DOUBLE_MS 内第二次按下（自装低级键盘钩子记的 g_lwinDownTick）。
-    ; 物理 Win down 已放行给系统，这里只补 {Blind}{LWin up} 收尾，系统自己当成一次完整
-    ; Win 点击 -> 原生弹出开始菜单；随后补 LShift 把第一次切过去的输入法切回。
-    if (g_lwinLastTapUpTick && g_lwinDownTick > g_lwinLastTapUpTick && (g_lwinDownTick - g_lwinLastTapUpTick <= LWIN_DOUBLE_MS)) {
-        g_lwinLastTapUpTick := 0
-        ; 物理 Win down 已放行给系统（见 ~*LWin），物理 Win up 被自装钩子拦下；这里只补
-        ; {Blind}{LWin up} 收尾，系统当成一次完整 Win 点击 -> 原生弹出开始菜单并保持打开；
-        ; 随后补 LShift 把第一次切过去的输入法切回（切两次=没切）。
-        SendInput "{Blind}{LWin up}"
-        Sleep 40
+    ; 纯轻敲（期间没按过别的键）且没超过阈值：补发 LShift 轻敲切换中英文输入法
+    if (A_PriorKey = "LWin" && dur <= LWIN_TAP_MAX_MS) {
         SendInput "{Blind}{LShift down}"
         Sleep 40
         SendInput "{Blind}{LShift up}"
-        ReinstallLWinHook()
-        g_lwinInjecting := false
-        return
     }
-    ; 纯轻敲：先记下松开时刻，再 Shift 按下 -> 等40ms -> Shift 松开 -> 等40ms -> Win 松开
-    ; 必须带 {Blind}：否则 AHK 会先把「逻辑上还按着的 Win」松开再按 Shift，反而触发开始菜单
-    ; 中间留间隔：给系统时间把这次 Shift 记成「按过别的键」，Win 松开时才不会弹开始菜单
-    g_lwinLastTapUpTick := A_TickCount
-    SendInput "{Blind}{LShift down}"
-    Sleep 40
-    SendInput "{Blind}{LShift up}"
-    Sleep 40
-    SendInput "{Blind}{LWin up}"
-    ReinstallLWinHook()
-    g_lwinInjecting := false
 }
-
 
 ; ============================================================
 ; 右Win 单按 = 发 Esc（2026-12-21 改）
@@ -724,7 +592,6 @@ $*RWin::{
     g_rwinStartOpenAtDown := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
     g_rwinInjecting := true
     SendInput "{Blind}{RWin down}"
-    ReinstallLWinHook()
     g_rwinInjecting := false
 }
 
@@ -739,8 +606,7 @@ $*RWin Up::{
     ; 组合键 / 开始菜单本来开着 -> 当普通 Win 键，只补发松开
     if (g_rwinStartOpenAtDown || (A_PriorKey != g_rwinPriorKey && A_PriorKey != "RWin")) {
         SendInput "{Blind}{RWin up}"
-        ReinstallLWinHook()
-        g_rwinInjecting := false
+            g_rwinInjecting := false
         return
     }
     ; 纯单按：F13 轻敲（抑制开始菜单）-> RWin 松开 -> Esc
@@ -751,7 +617,6 @@ $*RWin Up::{
     SendInput "{Blind}{RWin up}"
     Sleep 40
     SendInput "{Esc}"
-    ReinstallLWinHook()
     g_rwinInjecting := false
 }
 
@@ -760,7 +625,7 @@ $*RWin Up::{
 ; 左Alt：2026-12-23 起本脚本不再拦截，恢复系统原生行为（Alt+Tab / Alt+F4 / Alt+1/2/3 等组合键照常）。
 ;   · 原「单按左 Alt 弹开始菜单」已删除（含 tl50 系统菜单模式取消 LAltCancelTl50Menu 和兜底重试 LAltRetryStartMenu）：
 ;     无菜单栏窗口(tl50 / xiadan 等)按 Alt 会进入系统菜单模式吃掉注入的 Win 点击，要逐个程序特殊处理太麻烦。
-;   · 开始菜单改由「连按两次左 Win」弹出（见上方 LWin 逻辑）。
+;   · 开始菜单用系统原生 Ctrl+Esc。
 ; ============================================================
 
 
@@ -771,8 +636,8 @@ $*RWin Up::{
 ;       AHK 逻辑上 Win 是按着的，裸 d 要求无修饰键、根本不触发（2026-12-22 踩过）。
 ;     #d 触发时吞掉 D（不传给系统），原生 Win+D「显示桌面」在左 Win 期间不会触发。
 ;   · 右 Win 按着时 #HotIf 条件为假 -> #d 不生效，D 正常传给系统 -> 右 Win+D 保持原生「显示桌面」。
-;   · 流程：F13 轻敲（抑制开始菜单）-> 注入 LWin up（松开 Win，让 Listary 能收到 ^!j）
-;     -> 发 ^!j 弹出 -> 置 g_lwinListaryFired，$*LWin Up 里就不再补发任何键。
+;   · 流程：注入 LWin up（松开 Win，让 Listary 能收到 ^!j）-> 发 ^!j 弹出
+;     -> 置 g_lwinListaryFired，$*LWin Up 里直接返回不补发 LShift。
 ;   · ★ 不要加「前台是 Listary 就先 Esc」的预处理：实测手动 Ctrl+Alt+J 每次都能弹，
 ;     那段多余 Esc 反而导致「按 Esc 关掉后 Win+D 不弹」（关掉后 Listary 隐藏窗口仍在前台，
 ;     多余 Esc 破坏状态，紧跟的 ^!j 失效）。2026-12-22 踩过。
@@ -781,40 +646,21 @@ $*RWin Up::{
 ;   · ★ 不用 WinExist("ahk_exe Listary.exe") 判断搜索框：Listary 常驻有隐藏窗口，
 ;     前台没搜索框时也返回句柄；要用前台进程名 WinGetProcessName("A")。
 ; ============================================================
-; ★ 2026-12-29：条件用 g_lwinHeld（由自装低级键盘钩子维护；~*LWin 只负责放行物理按下，见上）。
+; ★ 2026-12-29：条件用 g_lwinHeld（~*LWin / $*LWin Up 维护；按下时已补 F13，松手不弹菜单）。
 #HotIf g_lwinHeld
 #d:: {
-    global g_lwinHeld, g_lwinInjecting, g_lwinListaryFired
+    global g_lwinHeld, g_lwinListaryFired
     ; 必须是左 Win 按住（右 Win+D 不拦截，交给系统原生显示桌面）
-    if (!g_lwinHeld || g_lwinInjecting)
+    if (!g_lwinHeld)
         return
     g_lwinListaryFired := true
-    g_lwinInjecting := true
-    ; F13 轻敲：让系统认为「按过别的键」，随后的 Win 松开不弹开始菜单
-    SendInput "{Blind}{F13 down}"
-    Sleep 40
-    SendInput "{Blind}{F13 up}"
-    Sleep 40
-    ; 松开 Win（让 Listary 收到 ^!j）；不按回，用户松开物理左 Win 时 $*LWin Up 不补发
+    ; 松开 Win（让 Listary 收到 ^!j）；按下时已补过 F13，松手不会弹开始菜单
     SendInput "{Blind}{LWin up}"
     Sleep 50
-    ; ★★ 2026-12-22：直接发 ^!j 即可，不要做「前台是 Listary 就先 Esc」的预处理。
-    ;   实测手动 Ctrl+Alt+J 每次都能弹；那段多余的 Esc 才是「按 Esc 关掉后 Win+D 不弹」的元凶：
-    ;   关掉搜索框后 Listary 的隐藏窗口仍可能在前台，多余 Esc 破坏状态，紧跟的 ^!j 就不弹了。
-    ;   也不要用 fg 判据补发——窗口响应热键时前台短暂是 Listary.exe，判据不可靠。
     SendInput LISTARY_HOTKEY
     Sleep 200
-    ; ★★ 2026-12-22：主动复位状态机，不依赖物理松手事件。
-    ;   上面 {Blind}{LWin up} 让 Windows 认为 Win 松开，用户松开物理左 Win 时 $*LWin Up
-    ;   可能不再触发（逻辑状态已松开），g_lwinHeld 就会残留 true -> 下次 $*LWin 里
-    ;   if (g_lwinHeld) return 跳过注入，Win 没按下去，d 以裸键漏到下层（同花顺键盘精灵显示 d）。
-    ;   这里直接复位，保证下一次左 Win+D 是干净的开始。物理松手若真触发 Up，
-    ;   因 g_lwinHeld 已 false 会走 if (!g_lwinHeld) return，不会补发任何键，安全。
+    ; 主动复位，避免依赖物理松手事件（物理松手时 $*LWin Up 会因 g_lwinListaryFired 直接返回）
     g_lwinHeld := false
-    g_lwinInjecting := false
-    ReinstallLWinHook()
-    ; ★ 2026-12-29：g_lwinListaryFired 不再在这里清零，留给 $*LWin Up 物理松手时消费
-    ;   （新写法里 $*LWin Up 不再以 g_lwinHeld 为门，清零太早会被当成普通单按补发 LShift/Win up）。
 }
 #HotIf
 
