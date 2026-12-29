@@ -378,7 +378,7 @@ RunAsyncWorker(fn, key) {
 #f::RunAsync(switchToTHS, "ths")                ; 异步派发：热键线程立刻返回，不长时间占住钩子
 #^r::openRiLi
 #^f::tide
-#a::switchToZNZ
+#a::RunAsync(ActivateWorkBuddy)                 ; Win+A = 切回 WorkBuddy（原 Win+Esc，2026-12-29 改）
 #c::switchToTL50
 #s::switchTorealnews
 #^t::moveRealnews
@@ -387,7 +387,7 @@ RunAsyncWorker(fn, key) {
 #z::minimize_current_window
 #q::set_current_window_to_top
 #^w::ths_fenxi
-#Space::show_ths_yujin
+#Space::switchToZNZ                             ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
 #3::open_moniqi
 #1::RunAsync(switch_ths_to_paiban, "paiban")
 #2::RunAsync(switch_ths_to_fupan, "fupan")
@@ -633,10 +633,13 @@ $*LWin Up::{
         ;   凑成一次完整 Win 点击 -> Win+F / Win+C 等组合键松开后开始菜单弹出来。
         ;   F13 是无绑定功能键，让系统认为「期间按过别的键」，松开 Win 就不弹菜单，
         ;   且组合键本身（按 Win 期间按下的那个键）已经生效，不受影响。
+        ; ★ 2026-12-29：F13 两次 Sleep 从 40ms 缩到 5ms：这个分支在 Win 松开时同步执行，
+        ;   原来 ~90ms 的注入耗时偶尔会把 Win+F 等组合键的切换/激活拖慢约 100ms（偶发「卡一下」）。
+        ;   实测 5ms 仍能可靠让系统认为期间按过别的键（Win+F/Win+A/Win+Space/Win+D 均不弹开始菜单）。
         SendInput "{Blind}{F13 down}"
-        Sleep 40
+        Sleep 5
         SendInput "{Blind}{F13 up}"
-        Sleep 40
+        Sleep 5
         SendInput "{Blind}{LWin up}"
         ReinstallLWinHook()
         g_lwinInjecting := false
@@ -817,13 +820,11 @@ $*RWin Up::{
 #HotIf
 
 
-#Esc::RunAsync(ActivateWorkBuddy)   ; 不带 key：不做 10s 去重，#Esc 可连续按
-
-; Win+Esc 切回 WorkBuddy（2026-12-24 加固 v3：SetWindowPos 强制提到 TOPMOST 最顶）
-; 现场日志(15:46:14)证实 #Esc 触发且 WinActivate 报成功、前台已是 WorkBuddy，
+; Win+A 切回 WorkBuddy（2026-12-29 从 Win+Esc 改过来；2026-12-24 加固 v3：SetWindowPos 强制提到 TOPMOST 最顶）
+; 现场日志(15:46:14)证实热键触发且 WinActivate 报成功、前台已是 WorkBuddy，
 ; 但屏幕上 tl50 仍盖着它 —— WorkBuddy/tl50/TLBrowser 都是 TOPMOST，WinActivate 只设前台
 ; 活动窗口，不保证把它提到置顶带最上层。故先用 SetWindowPos(HWND_TOPMOST) 强制提到最顶。
-; 2026-12-24 19:20：原来 #Esc 同步执行 + Sleep 350，会占住热键线程 → 改 RunAsync。
+; 2026-12-24 19:20：原来同步执行 + Sleep 350，会占住热键线程 → 改 RunAsync。
 ; 2026-12-24 19:30：延迟复采里的「强切回」整个去掉 —— 100ms 版本实测再没触发过抢回，
 ;   之前 350ms 版本里那些「被抢回」其实大多是用户自己快速按 Win+F 切到同花顺被误判。
 ;   WinActivate + WinSetAlwaysOnTop 是同步完成的，正常路径不需要延迟补刀；
@@ -2619,10 +2620,19 @@ openRiLi() {
     Run "https://www.baidu.com/s?wd=%E6%97%A5%E5%8E%86"   ; 请将网址替换为实际需要打开的链接
 }
 
+FastActivate(hwnd) {
+    ; 2026-12-29: AHK 的 WinActivate 实测固定要 ~110ms（内部失败重试/AttachThreadInput 流程），
+    ; 直接 SetForegroundWindow 只要 0~16ms。先直调，确认没抢到前台再退回 WinActivate 兜底。
+    try DllCall("SetForegroundWindow", "Ptr", hwnd)
+    if (DllCall("GetForegroundWindow", "Ptr") = hwnd)
+        return
+    WinActivate("ahk_id " hwnd)
+}
+
 switchToTHS() {
     THS_path := "D:\THS\hexin.exe"
     SetTitleMatchMode("RegEx")
-    ; 切到同花顺时把 WorkBuddy 取消置顶，否则 #Esc 刚给它设的 TOPMOST 会让它一直盖在同花顺上面
+    ; 切到同花顺时把 WorkBuddy 取消置顶，否则 Win+A 刚给它设的 TOPMOST 会让它一直盖在同花顺上面
     wb_hwnd := WinExist("WorkBuddy AI")
     if (wb_hwnd)
         try WinSetAlwaysOnTop(false, "ahk_id " wb_hwnd)
@@ -2662,9 +2672,15 @@ switchToTHS() {
                 }
             }
         }
-        WinActivate("ahk_id " ths_hwnd)
+        FastActivate(ths_hwnd)
         ;有时下面这行执行的时候同花顺会挂，所以加个try
-        try WinMove(-7, 1, 1968, 1446, "ahk_id " ths_hwnd)
+        ;2026-12-29: 矩形已经是目标值就跳过 WinMove。WinMove 每次约 110ms(同花顺会重排/重绘),
+        ;而脚本每次都把它摆到同一矩形,绝大多数时候是无用功,还偶尔拖慢切换。
+        try {
+            WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " ths_hwnd)
+            if (wx != -7 || wy != 1 || ww != 1968 || wh != 1446)
+                WinMove(-7, 1, 1968, 1446, "ahk_id " ths_hwnd)
+        }
     } else {
         Run(THS_path)
     }
@@ -3047,13 +3063,6 @@ GetControlUnderMousePos(&CtrlX?, &CtrlY?, &CtrlW?, &CtrlH?) {
         return {x: cX, y: cY, width: cW, height: cH, control: ControlClassNN, winID: WinID}
     }
     return false
-}
-
-show_ths_yujin() {
-    if WinExist("预警结果") {
-        WinActivate("预警结果")
-        WinSetAlwaysOnTop(true, "预警结果")
-    }
 }
 
 open_moniqi(retryCount := 0) {
