@@ -519,7 +519,7 @@ IsStartLikeWindow(h) {
 
 ~*LWin:: {
     global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen
-    if (g_lwinSwallowed)
+    if (g_lwinSwallowed || g_lwinHeld)   ; 长按时的按键自动重复：只认第一次按下，不重置计时
         return
     g_lwinHeld := true
     g_lwinDownTick := A_TickCount
@@ -557,9 +557,15 @@ $*LWin Up:: {
             Sleep 40
             SendInput "{Blind}{LShift up}"
         } else {
-            ; F13 已抑制原生松手弹菜单，这里显式发 Ctrl+Esc 打开开始菜单
-            Sleep 20
-            SendInput "{Blind}{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+            ; 长按打开开始菜单：物理键盘长按时系统可能自动重复 Win 按下事件，导致原生松手菜单
+            ; 已经弹出来；也可能被 F13 抑制没弹。等一小会儿看前台：已经弹了就不动，没弹再显式开。
+            Sleep 80
+            if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")) {
+                ; 先补发 LWin up 释放物理 Win，否则系统仍认为 Win 按着，Ctrl+Esc 会变成 Win+Ctrl+Esc 无效
+                SendInput "{Blind}{LWin up}"
+                Sleep 40
+                SendInput "{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+            }
         }
     }
 }
