@@ -2781,38 +2781,51 @@ switchToGBJC_old() {
     moveRealnews()
 }
 
+; 从 Z:\config.json 读取某个 stockapp 窗口保存的位置/大小（形如 "xueqiuWindow": [0, 7, 886, 1433]）
+ReadStockappWindowPos(key) {
+    try {
+        txt := FileRead("Z:\config.json", "UTF-8")
+        if RegExMatch(txt, '"' key '"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]', &m)
+            return [Integer(m[1]), Integer(m[2]), Integer(m[3]), Integer(m[4])]
+    }
+    return 0
+}
+
+; 恢复 guba/xueqiu/jiucai 中的一个窗口：
+;   1) WinRestore 恢复最小化
+;   2) 若窗口被缩成极小（实测开机后 xueqiu/jiucai 偶发变成 120x2 的退化状态：
+;      pywebview 无边框窗口启动时 minimize 后 normal rect 变成 0,0,120,2，
+;      这时 WinRestore 是空操作），就按 config.json 里保存的位置重新摆回去
+;   返回窗口句柄（找不到为 0）
+RestoreStockappWindow(title, cfgKey, oldHwnd := 0) {
+    oldMode := A_TitleMatchMode
+    SetTitleMatchMode(1)
+    hwnd := (oldHwnd && WinExist("ahk_id " oldHwnd)) ? oldHwnd : WinExist(title " ahk_exe python.exe")
+    SetTitleMatchMode(oldMode)
+    if !hwnd
+        return 0
+    WinRestore("ahk_id " hwnd)
+    WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+    if (ww < 300 || wh < 200) {
+        if (pos := ReadStockappWindowPos(cfgKey))
+            WinMove(pos[1], pos[2], pos[3], pos[4], "ahk_id " hwnd)
+    }
+    return hwnd
+}
+
 switchToGBJC() {
     static guba_hwnd := 0, jiucai_hwnd := 0, xueqiu_hwnd := 0
 
-    ; 恢复最小化窗口
-    if WinExist("ahk_id " jiucai_hwnd)
-        WinRestore("ahk_id " jiucai_hwnd)
-    else
-        jiucai_hwnd := WinExist("jiucai ahk_exe python.exe")
-        if jiucai_hwnd
-            WinRestore("ahk_id " jiucai_hwnd)
+    jiucai_hwnd := RestoreStockappWindow("jiucai", "jiucaiWindow", jiucai_hwnd)
+    xueqiu_hwnd := RestoreStockappWindow("xueqiu", "xueqiuWindow", xueqiu_hwnd)
+    guba_hwnd   := RestoreStockappWindow("guba",   "gubaWindow",   guba_hwnd)
 
-    if WinExist("ahk_id " xueqiu_hwnd)
-        WinRestore("ahk_id " xueqiu_hwnd)
-    else
-        xueqiu_hwnd := WinExist("xueqiu ahk_exe python.exe")
-        if xueqiu_hwnd
-            WinRestore("ahk_id " xueqiu_hwnd)
-
-    if WinExist("ahk_id " guba_hwnd)
-        WinRestore("ahk_id " guba_hwnd)
-    else
-        guba_hwnd := WinExist("guba ahk_exe python.exe")
-        if guba_hwnd
-            WinRestore("ahk_id " guba_hwnd)
-
-    if WinExist("ahk_id " jiucai_hwnd)
+    if jiucai_hwnd
         WinSetAlwaysOnTop(1, "ahk_id " jiucai_hwnd)
-    if WinExist("ahk_id " xueqiu_hwnd)
+    if xueqiu_hwnd
         WinSetAlwaysOnTop(1, "ahk_id " xueqiu_hwnd)
-    if WinExist("ahk_id " guba_hwnd)
+    if guba_hwnd
         WinSetAlwaysOnTop(1, "ahk_id " guba_hwnd)
-
 
     moveRealnews()
 }
