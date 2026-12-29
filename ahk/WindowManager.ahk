@@ -530,7 +530,7 @@ IsStartLikeWindow(h) {
 }
 
 ~*LWin:: {
-    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, g_lwinPriorAtDown, LWIN_TAP_MAX_MS
+    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, g_lwinPriorAtDown, g_lwinCombo, LWIN_TAP_MAX_MS
     if (g_lwinSwallowed || g_lwinHeld || g_lwinInjecting)   ; 长按自动重复/自己注入：忽略
         return
     g_lwinHeld := true
