@@ -705,6 +705,9 @@ $*RWin Up::{
 ; ============================================================
 ; ★ 2026-12-29：条件用 g_lwinHeld（~*LWin / $*LWin Up 维护；按下时已补 F13，松手不弹菜单）。
 #HotIf g_lwinHeld
+; 左Win 按住期间系统自动重复发送的 Win 按下事件：吞掉不传给系统，
+; 否则长按自动弹出开始菜单后，松手那一下会被系统当成 Win 点击把菜单关掉（再被补开，多弹一次）。
+$*LWin:: return
 #d:: {
     global g_lwinHeld, g_lwinListaryFired, g_lwinCombo
     ; 必须是左 Win 按住（右 Win+D 不拦截，交给系统原生显示桌面）
