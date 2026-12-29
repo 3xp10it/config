@@ -376,30 +376,30 @@ MarkWinCombo(fn) {
 +Backspace::SendInput("{Delete}")
 
 ; ----- 应用程序快速切换热键 -----
-#g::MarkWinCombo(() => switchToChrome)
-#^g::MarkWinCombo(() => switchToUseChrome)
-#^e::MarkWinCombo(() => open_tbjl_bat)
-#^d::MarkWinCombo(() => switchToShortDrama) ; Win+Ctrl+D = 切到/打开 短剧播放器
-#^x::MarkWinCombo(() => switchToThunder) ; Win+Ctrl+X = 切到/打开 迅雷
-#w::MarkWinCombo(() => switchToWechat)
-#^b::MarkWinCombo(() => switchToryij)
+#g::MarkWinCombo(() => switchToChrome())
+#^g::MarkWinCombo(() => switchToUseChrome())
+#^e::MarkWinCombo(() => open_tbjl_bat())
+#^d::MarkWinCombo(() => switchToShortDrama()) ; Win+Ctrl+D = 切到/打开 短剧播放器
+#^x::MarkWinCombo(() => switchToThunder()) ; Win+Ctrl+X = 切到/打开 迅雷
+#w::MarkWinCombo(() => switchToWechat())
+#^b::MarkWinCombo(() => switchToryij())
 #f::MarkWinCombo(() => RunAsync(switchToTHS, "ths")) ; 异步派发：热键线程立刻返回，不长时间占住钩子
-#^r::MarkWinCombo(() => openRiLi)
-#^f::MarkWinCombo(() => tide)
+#^r::MarkWinCombo(() => openRiLi())
+#^f::MarkWinCombo(() => tide())
 #a::MarkWinCombo(() => RunAsync(ActivateWorkBuddy)) ; Win+A = 切回 WorkBuddy（原 Win+Esc，2026-12-29 改）
-#c::MarkWinCombo(() => switchToTL50)
-#s::MarkWinCombo(() => switchTorealnews)
-#^t::MarkWinCombo(() => moveRealnews)
-#t::MarkWinCombo(() => switchToGBJC)
-#x::MarkWinCombo(() => switchToXIADAN)
-#z::MarkWinCombo(() => minimize_current_window)
-#q::MarkWinCombo(() => set_current_window_to_top)
-#^w::MarkWinCombo(() => ths_fenxi)
-#Space::MarkWinCombo(() => switchToZNZ) ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
-#3::MarkWinCombo(() => open_moniqi)
+#c::MarkWinCombo(() => switchToTL50())
+#s::MarkWinCombo(() => switchTorealnews())
+#^t::MarkWinCombo(() => moveRealnews())
+#t::MarkWinCombo(() => switchToGBJC())
+#x::MarkWinCombo(() => switchToXIADAN())
+#z::MarkWinCombo(() => minimize_current_window())
+#q::MarkWinCombo(() => set_current_window_to_top())
+#^w::MarkWinCombo(() => ths_fenxi())
+#Space::MarkWinCombo(() => switchToZNZ()) ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
+#3::MarkWinCombo(() => open_moniqi())
 #1::MarkWinCombo(() => RunAsync(switch_ths_to_paiban, "paiban"))
 #2::MarkWinCombo(() => RunAsync(switch_ths_to_fupan, "fupan"))
-#^s::MarkWinCombo(() => ths_xiadie_yujin_confirm)
+#^s::MarkWinCombo(() => ths_xiadie_yujin_confirm())
 
 ; ============================================================
 ; ★ f 键补救：手快时「f 先到、Win 后到」也要触发 #f
@@ -755,7 +755,7 @@ ActivateWorkBuddy() {
 ; ----- 窗口位置控制热键 -----
 ^+h::move_current_window_to_left
 ^+l::move_current_window_to_right
-#+f::MarkWinCombo(() => fullscreen_current_window)
+#+f::MarkWinCombo(() => fullscreen_current_window())
 
 ; ============================================================
 ; Ctrl+J / Ctrl+K → 下 / 上 方向键；Ctrl+H / Ctrl+L → 左 / 右 方向键
