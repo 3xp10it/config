@@ -553,14 +553,13 @@ g_lwinHookHandle := DllCall("SetWindowsHookExW", "Int", 13, "Ptr", g_lwinHookPro
 ; ★ 重新安装自装低级键盘钩子（Unhook + SetHook），把它挪回钩子链最前面。
 ;   实测：脚本里任何一次 SendInput（AHK 默认 Send 模式也是 SendInput）之后，AHK 会把自己的
 ;   键盘钩子重新装到链首；钩子被压到后面时事件可能被 AHK 钩子先吞掉（看不全按下/松开）。
-;   所以：各热键里发完键后调用一次；另加 100ms 定时器兜底（覆盖 Ctrl+H/L 等其它 Send 位置）。
+;   所以：各热键里发完键后调用一次，把钩子挪回链首。不再用常驻定时器空转。
 ReinstallLWinHook() {
     global g_lwinHookProc, g_lwinHookHandle
     if (g_lwinHookHandle)
         DllCall("UnhookWindowsHookEx", "Ptr", g_lwinHookHandle)
     g_lwinHookHandle := DllCall("SetWindowsHookExW", "Int", 13, "Ptr", g_lwinHookProc, "Ptr", DllCall("GetModuleHandleW", "Ptr", 0, "Ptr"), "UInt", 0, "Ptr")
 }
-SetTimer(ReinstallLWinHook, 100)
 
 LowLevelLWinProc(nCode, wParam, lParam) {
     global g_lwinHeld, g_lwinDownTick, g_lwinListaryFired, g_lwinHookHandle, g_lwinInjecting
