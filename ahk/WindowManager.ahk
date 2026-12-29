@@ -603,6 +603,9 @@ $*LWin Up:: {
     global g_lwinDownTick, g_lwinHeld, g_lwinListaryFired, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, LWIN_TAP_MAX_MS
     if (g_lwinInjecting)
         return
+    ; 显式补发 LWin up：长按自动重复后物理松开时，系统可能仍认为 Win 按着，
+    ; 之后再按 H 会变成 Win+H 打开听写。无条件补一次，确保系统/AHK 都清掉 Win 按下状态。
+    SendInput "{Blind}{LWin up}"
     if (g_lwinSwallowed) {
         g_lwinSwallowed := false
         g_lwinHeld := false
