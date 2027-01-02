@@ -1,4 +1,4 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
 ; 热键触发频率上限。默认 70 次 / 2000ms，实测太紧：滚轮类热键（gg/G 滚动、鼠标滚轮连发）
 ; 快速滚一下就弹「71 hotkeys have been received in the last 1750ms」确认框，直接打断操作。
@@ -42,6 +42,15 @@ g_injCtrlUpTick := 0      ; 最近一次 CapsLock 注入 Ctrl up 的时刻（用
 ; 用计数器精确抵消：发送前 +1，处理器里遇到就 -1 并原样返回，绝不动任何状态。
 g_injCtrlUpN := 0
 g_injCtrlDownN := 0
+
+; ---------- 自绘托盘图标 / 右键菜单（单脚本方案，详见文件末尾 WmTrayInit 段） ----------
+g_wmTrayMsg := 0          ; Shell_NotifyIconW 回调消息（RegisterWindowMessage 得到）
+g_wmTrayAdded := 0        ; 自己的托盘图标是否已注册
+g_wmTrayIcon := 0         ; 托盘图标 HICON
+g_wmMenuGui := ""         ; 自绘托盘菜单 Gui 对象（空 = 未打开）
+g_wmMenuHwnd := 0         ; 自绘托盘菜单窗口句柄（0 = 未打开）
+g_wmMenuRows := []        ; 菜单行几何：{cmd, ctrl, sx, sy, sw, sh}
+g_wmMenuOpenAt := 0       ; 最近一次弹出/防抖时刻
 
 ; ---------- 同花顺相关全局变量 ----------
 cmds_should_show_realnews := "0"
@@ -268,6 +277,25 @@ OnMessage(WM_SHELLHOOK, ShellMessageHandler)
 ; 初始化同花顺遮罩
 CreateOverlays()
 
+; explorer.exe 新窗口自动字母高亮（见 ScExplorerAutoHlInit）
+ScExplorerAutoHlInit()
+
+; 自绘托盘图标 + 右键菜单（隐藏 AHK 默认托盘图标，改由脚本自己弹非模态菜单，见 WmTrayInit）
+WmTrayInit()
+
+; 预热 UIA COM + Shell UIA provider（重载后 200ms 异步跑一次）：
+; 否则重载后第一次长按左Win / #d 要等 CoCreateInstance(CLSID_CUIAutomation) 和
+; StartMenuExperienceHost 的 UIA 树冷启动，比后续慢 ~0.9s（实测首轮 1.77s vs 后续 0.90s）
+SetTimer(ScUiaWarmup, -200)
+
+ScUiaWarmup() {
+    h := DllCall("FindWindowW", "wstr", "Shell_TrayWnd", "ptr", 0, "ptr")
+    if (!h)
+        return
+    items := ScCollect(h)
+    ScReleaseItems(items)
+}
+
 ; 启动/重载标记，便于确认当前运行的是哪一版代码
 write("=== WindowManager 启动/重载 ===")
 
@@ -355,23 +383,142 @@ RunAsyncWorker(fn, key) {
     }
 }
 
-MarkWinCombo(fn) {
-    global g_lwinCombo, g_lwinLongOpened, g_lwinStartOpen
+MarkWinCombo(fn, keepStart := false) {
+    global g_lwinCombo, g_lwinLongOpened, g_scAutoHlActive, g_scStartMenu, g_scLongAutoHlSeq, g_scActive, g_lwinScClosed
+    ; 长按左Win 自动高亮了开始菜单/任务栏后又慢按 Win+组合键（如 #e/#w）：
+    ; 先把快照覆盖层收起并还原被藏起来的菜单/任务栏，再走正常关菜单+执行动作
+    if (!keepStart) {
+        g_scLongAutoHlSeq += 1
+        ; 不要求 g_scStartMenu 已置位：ScStart 可能还在异步收集元素，
+        ; 但 g_scAutoHlActive 已在调度时同步置 true，必须立刻收掉自动高亮并还原被藏的菜单/任务栏
+        if (g_scAutoHlActive)
+            ScClose(true)
+        ; 字母提示层（#d）显示中按其它 Win 组合键（#e/#f/#c…）：先收起提示层再执行动作
+        ; （之前只收自动高亮，普通 #d 提示层会留在屏幕上、InputHook 也还在收字母）
+        if (g_scActive)
+            ScClose(true)
+    }
     g_lwinCombo := true
-    ; 左Win 按住超过 130ms 时定时器已经弹出了开始菜单/搜索面板；
-    ; 若用户其实是慢按组合键（如按住 Win 稍久再按空格），先关掉面板并清标志，
-    ; 否则目标窗口会被面板挡住、松手时还会再弹一次。
-    if (g_lwinLongOpened || g_lwinStartOpen || IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))) {
-        g_lwinLongOpened := false
-        g_lwinStartOpen := false
-        Loop 3 {
-            if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+    ; 左Win 按住超过 130ms 时定时器已经（或正在，由工作线程异步）弹出开始菜单/搜索面板；
+    ; 若用户其实是慢按组合键（如按住 Win 稍久再按 C/X），立刻把面板关掉并执行动作。
+    ; ★ 不能像以前那样 Sleep 等菜单关闭/等前台切换（最长 600ms+，就是「组合键要缓一会」的根源）：
+    ;   只发一次 Esc（仅当前台就是菜单时，别误发给目标窗口），然后马上执行 fn；
+    ;   菜单若晚到抢了前台，由 ScWinComboMenuGuard 定时器（180/420/600/900/1300ms 后各查一次）补 Esc。
+    ; keepStart=true（#d 专用）：开始菜单开着时故意不关，要的就是在菜单上标字母点菜单项。
+    if (keepStart) {
+        ; 提示层(#d)显示中按左Win：按下时已收起提示层 → 再按 d 只算收起（不再重开），保持 #d 再按一次取消
+        if (g_lwinScClosed) {
+            g_lwinScClosed := false
+            return
+        }
+        if (g_lwinLongOpened) {
+            ; #d 且菜单是长按刚弹出的（工作线程异步打开）：等菜单真正到前台再标字母（最多 450ms），
+            ; 否则 ScStart 会按普通窗口模式出层，随后菜单到前台又被 ScWatch 关掉
+            t0 := A_TickCount
+            while (A_TickCount - t0 < 450 && !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")))
+                Sleep 10
+        }
+        fn.Call()
+        return
+    }
+    ; 其它 Win 组合键：慢按时菜单可能已经/正在弹出 → 先关菜单；
+    ; 若菜单此刻正占着前台（Esc 关掉要 ~100ms 动画），fn 交给定时器等菜单真正离开前台再跑
+    ; （否则 WinActivate 会被正在关闭的菜单吃掉：目标窗口切不过去，前台掉回原窗口）。
+    if ScCloseStartIfCombo(fn)
+        return
+    fn.Call()
+}
+
+; 发 Esc 关开始菜单/搜索面板。
+; ★ 必须临时挂起热键：慢按组合键时左Win 逻辑上还按着（*LWin 补发过 LWin down），我们 SendInput 的 Esc
+;   会被 AHK 当成 Win+Esc 命中 #Esc（运行 tide.py）→ 它的 MarkWinCombo 又发 Esc → 递归到
+;   1001 次弹「1001 hotkeys have been received」错误框、主线程卡死，Esc 也根本到不了开始菜单。
+;   挂起期间（SendInput 的 ~1ms）热键不触发，Esc 原样送给系统把菜单关掉。
+SendMenuEsc() {
+    ; ★ 安全红线（2027-01-01 第三次误取消 WorkBuddy 对话）：
+    ;   这个 Esc 只许发给系统开始菜单/搜索窗口，绝不盲发给任意前台程序。
+    ;   开始菜单/托盘溢出浮窗的快照模式把真菜单 SW_HIDE 后，前台可能短暂掉到
+    ;   WorkBuddy AI 等应用窗口，此时轻点左Win 补发的 Esc 会直接取消用户正在进行的对话。
+    ;   若菜单刚被 ShowWindow(SW_SHOW) 还原、前台还没切过去，最多等 120ms；
+    ;   始终不是菜单窗口就一声不响地放弃，绝不让 Esc 落到别的应用上。
+    fg := DllCall("GetForegroundWindow", "ptr")
+    if (!IsStartLikeWindow(fg)) {
+        t0 := A_TickCount
+        while (A_TickCount - t0 < 120) {
+            Sleep 10
+            fg := DllCall("GetForegroundWindow", "ptr")
+            if IsStartLikeWindow(fg)
                 break
-            SendInput "{Esc}"
-            Sleep 40
+        }
+        if (!IsStartLikeWindow(fg))
+            return
+    }
+    wasSusp := A_IsSuspended
+    if !wasSusp
+        Suspend(true)
+    SendInput "{Esc}"
+    if !wasSusp
+        Suspend(false)
+}
+
+; 慢按 Win 组合键时把「长按左Win 自动弹出的开始菜单/搜索面板」关掉（不阻塞，不等待动画）。
+; 触发条件：长按定时器已弹过菜单（g_lwinLongOpened）、按下时菜单已开着（g_lwinStartOpen）、
+; 或此刻前台就是菜单。只在前台确实是菜单类窗口时才发 Esc（别把 Esc 误发给目标程序）。
+ScCloseStartIfCombo(fn := 0) {
+    global g_lwinLongOpened, g_lwinStartOpen, g_lwinSeq
+    longOpened := g_lwinLongOpened
+    startOpen := g_lwinStartOpen
+    g_lwinLongOpened := false
+    g_lwinStartOpen := false
+    fgStart := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+    if (!(longOpened || startOpen || fgStart))
+        return false
+    if (fgStart)
+        SendMenuEsc()
+    seq := g_lwinSeq
+    if (fn) {
+        if (fgStart) {
+            ; 菜单正在前台：等它真正关掉再执行组合键动作（非阻塞轮询，最多 700ms）
+            t0 := A_TickCount
+            SetTimer(() => ScComboWaitMenuThenRun(seq, fn, t0), -40)
+            return true
+        }
+        ; 菜单还没到前台（工作线程的 Invoke 还在路上）：立刻执行动作，晚到的菜单由下面的 Guard 关掉
+    }
+    SetTimer(() => ScWinComboMenuGuard(seq), -180)
+    SetTimer(() => ScWinComboMenuGuard(seq), -420)
+    SetTimer(() => ScWinComboMenuGuard(seq), -600)
+    SetTimer(() => ScWinComboMenuGuard(seq), -900)
+    SetTimer(() => ScWinComboMenuGuard(seq), -1300)
+    return true
+}
+
+; 慢按组合键时菜单正占着前台：等它真正关掉（前台不再是开始菜单/搜索面板）再执行组合键动作。
+; 搜索面板 → 整屏菜单 有时要两次 Esc：每次轮询若前台还是菜单就再补一个 Esc。
+ScComboWaitMenuThenRun(seq, fn, t0) {
+    global g_lwinSeq
+    if (seq != g_lwinSeq)
+        return
+    if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")) {
+        if (A_TickCount - t0 < 700) {
+            SendMenuEsc()
+            SetTimer(() => ScComboWaitMenuThenRun(seq, fn, t0), -35)
+            return
         }
     }
     fn.Call()
+}
+
+; 慢按组合键后，工作线程异步弹出的开始菜单/搜索面板可能晚一步才到前台：
+; 每次只查「前台是不是开始菜单类窗口」，是就补一个 Esc 关掉；不重跑组合键动作
+; （switchToXIADAN 等 toggle 类热键重跑会把刚切出来的窗口又最小化回去）。
+; seq 与 g_lwinSeq 不同 = 期间用户又按过一次左Win（比如自己开菜单），直接作废。
+ScWinComboMenuGuard(seq) {
+    global g_lwinSeq
+    if (seq != g_lwinSeq)
+        return
+    if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+        SendMenuEsc()
 }
 
 ; ============================================================
@@ -389,30 +536,98 @@ MarkWinCombo(fn) {
 +Backspace::SendInput("{Delete}")
 
 ; ----- 应用程序快速切换热键 -----
-#g::MarkWinCombo(() => switchToChrome())
-#^g::MarkWinCombo(() => switchToUseChrome())
-#^e::MarkWinCombo(() => open_tbjl_bat())
-#^d::MarkWinCombo(() => switchToShortDrama()) ; Win+Ctrl+D = 切到/打开 短剧播放器
-#^x::MarkWinCombo(() => switchToThunder()) ; Win+Ctrl+X = 切到/打开 迅雷
-#w::MarkWinCombo(() => switchToWechat())
-#^b::MarkWinCombo(() => switchToryij())
-#f::MarkWinCombo(() => RunAsync(switchToTHS, "ths")) ; 异步派发：热键线程立刻返回，不长时间占住钩子
-#^r::MarkWinCombo(() => openRiLi())
-#^f::MarkWinCombo(() => tide())
-#a::MarkWinCombo(() => RunAsync(ActivateWorkBuddy)) ; Win+A = 切回 WorkBuddy（原 Win+Esc，2026-12-29 改）
-#c::MarkWinCombo(() => switchToTL50())
-#s::MarkWinCombo(() => switchTorealnews())
-#^t::MarkWinCombo(() => moveRealnews())
-#t::MarkWinCombo(() => switchToGBJC())
-#x::MarkWinCombo(() => switchToXIADAN())
-#z::MarkWinCombo(() => minimize_current_window())
-#q::MarkWinCombo(() => set_current_window_to_top())
-#^w::MarkWinCombo(() => ths_fenxi())
-#Space::MarkWinCombo(() => switchToZNZ()) ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
-#3::MarkWinCombo(() => open_moniqi())
-#1::MarkWinCombo(() => RunAsync(switch_ths_to_paiban, "paiban"))
-#2::MarkWinCombo(() => RunAsync(switch_ths_to_fupan, "fupan"))
-#^s::MarkWinCombo(() => ths_xiadie_yujin_confirm())
+; 统一走 WinCombo(key)：开始菜单/搜索面板占着前台时（左Win 被吞掉，见 *LWin 的 startOpen 分支），
+; 由临时裸键热键（ScLwinTempDispatch）用同一个 key 调进来，两处逻辑只此一份。
+#g::WinCombo("g")
+#^g::WinCombo("^g")
+#^e::WinCombo("^e")
+#^d::WinCombo("^d") ; Win+Ctrl+D = 切到/打开 短剧播放器
+#^x::WinCombo("^x") ; Win+Ctrl+X = 切到/打开 迅雷
+#w::WinCombo("w")
+#^b::WinCombo("^b")
+#f::WinCombo("f") ; 异步派发：热键线程立刻返回，不长时间占住钩子
+#^r::WinCombo("^r")
+#Esc::WinCombo("Esc") ; Win+Esc = 运行 tide.py（原 #^f，2026-12-30 改）
+#^f::WinCombo("^f") ; Win+Ctrl+F = 切换实时新闻（原左Win+D，2026-12-30 改）
+#a::WinCombo("a") ; Win+A = 切回 WorkBuddy（原 Win+Esc，2026-12-29 改）
+#c::WinCombo("c")
+; （2026-12-30 热键重排：#d=字母提示点击 Shortcat（原 #+h）；#^f=切换实时新闻 switchTorealnews（原左Win+D）；#Esc=运行 tide.py（原 #^f）；#s=弹 Listary 不变）
+#^t::WinCombo("^t")
+#t::WinCombo("t")
+#x::WinCombo("x")
+#z::WinCombo("z")
+#q::WinCombo("q")
+#^w::WinCombo("^w")
+#Space::WinCombo("Space") ; Win+空格 = 切到指南针（原 Win+A，2026-12-29 改）
+#3::WinCombo("3")
+#1::WinCombo("1")
+#2::WinCombo("2")
+#^s::WinCombo("^s")
+#d::WinCombo("d") ; Win+D = 字母提示点击（Shortcat 式，见 ScStart 注释；原 #+h，2026-12-30 改）；keepStart=true：开始菜单开着时不关它，直接标菜单里的可点项（2026-12-31）
+
+WinCombo(key) {
+    switch key {
+        case "g": MarkWinCombo(() => switchToChrome())
+        case "^g": MarkWinCombo(() => switchToUseChrome())
+        case "^e": MarkWinCombo(() => open_tbjl_bat())
+        case "^d": MarkWinCombo(() => switchToShortDrama())
+        case "^x": MarkWinCombo(() => switchToThunder())
+        case "w": MarkWinCombo(() => switchToWechat())
+        case "^b": MarkWinCombo(() => switchToryij())
+        case "f": MarkWinCombo(() => RunAsync(switchToTHS, "ths"))
+        case "^r": MarkWinCombo(() => openRiLi())
+        case "Esc": MarkWinCombo(() => tide())
+        case "^f": MarkWinCombo(() => switchTorealnews())
+        case "a": MarkWinCombo(() => RunAsync(ActivateWorkBuddy))
+        case "c": MarkWinCombo(() => switchToTL50())
+        case "e": MarkWinCombo(() => openExplorer())
+        case "^t": MarkWinCombo(() => moveRealnews())
+        case "t": MarkWinCombo(() => switchToGBJC())
+        case "x": MarkWinCombo(() => switchToXIADAN())
+        case "z": MarkWinCombo(() => minimize_current_window())
+        case "q": MarkWinCombo(() => set_current_window_to_top())
+        case "^w": MarkWinCombo(() => ths_fenxi())
+        case "Space": MarkWinCombo(() => switchToZNZ())
+        case "3": MarkWinCombo(() => open_moniqi())
+        case "1": MarkWinCombo(() => RunAsync(switch_ths_to_paiban, "paiban"))
+        case "2": MarkWinCombo(() => RunAsync(switch_ths_to_fupan, "fupan"))
+        case "^s": MarkWinCombo(() => ths_xiadie_yujin_confirm())
+        case "s": LWinListary()
+        case "d": MarkWinCombo(() => RunAsync(ScStart, "sc"), true)
+    }
+}
+
+; 左Win 被吞掉（开始菜单/搜索/缩略图浮窗在前台，见 *LWin 的 startOpen 分支）期间，
+; 物理 Win 没发给系统，AHK 逻辑上也不知道 Win 按着 → #w/#c/#x 等热键全都不触发，
+; 字母只会打进搜索框（用户反馈：长按左Win 弹出系统菜单后 #w/#c/#x 全失效）。
+; 解决：这段期间临时挂一批裸键（和 ^键）热键顶替对应的 # / #^ 热键，松手时全部卸掉。
+;   · 裸 g / 裸 f 已被 ~g / ~*f 占用、^w 已被 SmartClose 占用，不在这里挂，
+;     改在它们各自的处理器开头判断 g_lwinStartOpen && g_lwinHeld 转给 WinCombo（不破坏原热键）。
+;   · 只操作本表里这些键（都是脚本里原本没有裸键/^键热键的），不会误关别的热键。
+g_lwinTempKeysOn := false
+ScLwinTempKeysOn() {
+    global g_lwinTempKeysOn
+    if (g_lwinTempKeysOn)
+        return
+    g_lwinTempKeysOn := true
+    for k in ["w", "c", "e", "x", "a", "t", "z", "q", "1", "2", "3", "Space", "Esc", "s", "d"]
+        try Hotkey(k, ScLwinTempDispatch.Bind(k), "On")
+    for k in ["g", "e", "d", "x", "b", "r", "f", "t", "s"]
+        try Hotkey("^" k, ScLwinTempDispatch.Bind("^" k), "On")
+}
+ScLwinTempKeysOff() {
+    global g_lwinTempKeysOn
+    if (!g_lwinTempKeysOn)
+        return
+    g_lwinTempKeysOn := false
+    for k in ["w", "c", "e", "x", "a", "t", "z", "q", "1", "2", "3", "Space", "Esc", "s", "d"]
+        try Hotkey(k, "Off")
+    for k in ["g", "e", "d", "x", "b", "r", "f", "t", "s"]
+        try Hotkey("^" k, "Off")
+}
+ScLwinTempDispatch(key, *) {
+    WinCombo(key)
+}
 
 ; ============================================================
 ; ★ f 键补救：手快时「f 先到、Win 后到」也要触发 #f
@@ -434,7 +649,15 @@ MarkWinCombo(fn) {
 ;           嫌窗口太大就调小，设 0 关闭整个补救。
 ; ============================================================
 ~*f:: {
-    global g_winFPending, g_winFWindowMs, g_bareFTick
+    global g_winFPending, g_winFWindowMs, g_bareFTick, g_lwinStartOpen, g_lwinHeld, g_scActive
+    ; 开始菜单开着、左Win 被吞掉期间：裸 f 顶替 #f（见 ScLwinTempKeysOn 说明；~*f 已占用不能另挂裸 f）
+    if (g_lwinStartOpen && g_lwinHeld) {
+        WinCombo("f")
+        return
+    }
+    ; 字母提示层（#d）显示中：f 是标签字母，不触发 f→Win 补救
+    if (g_scActive)
+        return
     if (g_winFWindowMs <= 0)
         return
     if GetKeyState("LWin", "P") || GetKeyState("RWin", "P")   ; Win 已经按着 = 正常顺序，不用补救
@@ -490,16 +713,19 @@ $*LWin:: {
 ; Win 键分工总览（2026-12-29 简化版，改 Win 相关热键前先看这里）
 ;   左Win（物理 LWin）：按下/松开都放行给系统，按下时补 F13 抑制松手弹开始菜单
 ;     · 轻点（不搭配其他键，按住 ≤ LWIN_TAP_MAX_MS=130ms） = 切换中英文输入法（松开时补发 LShift 轻敲）
+;       ★ 例外：字母提示层（#d）开着时，轻点左Win = 关闭提示层，不切输入法（2026-12-31 用户要求）
 ;     · 长按（按住到 130ms，期间没按别的键） = 自动弹出系统开始菜单（不切输入法）
 ;     · 开始菜单开着时单按       = 原生关闭开始菜单（不切输入法）
 ;     · 左Win + 其他键           = 普通 Win 组合键照常
-;     · 左Win + D                = 弹 Listary 搜索框（吞掉 D，发 ^!j；不显示桌面）
+;     · 左Win + S                = 弹 Listary 搜索框（吞掉 S，发 ^!j；原左Win+D，2026-12-30 对调）
+;     · 左Win/右Win + D          = 字母提示点击 Shortcat（原 #+h，2026-12-30 改；原生显示桌面被覆盖）
+;     · 左Win/右Win + Ctrl + F   = 切换实时新闻 switchTorealnews（原左Win+D，2026-12-30 改）
 ;     · 左Win + F                = 切回同花顺 switchToTHS
 ;                                  （裸 f 后 60ms 内再按左 Win 也补救触发，仅左 Win）
 ;   右Win（物理 RWin）：
 ;     · 单按                     = 发 Esc（F13 抑制菜单 → RWin up → Esc）；长按无功能
 ;     · 右Win + 其他键           = 原生 Win 组合键照常
-;     · 右Win + D                = 原生 显示桌面/恢复（#d 只在 g_lwinHeld 时生效，不拦截）
+;     · 右Win + D                = 也触发 #d（Shortcat 字母提示点击；AHK 的 # 不分左右，原生显示桌面被覆盖）
 ;   其他 #X 热键左右 Win 通用（AHK 的 # 不分左右）。
 ;   ★ 开始菜单用系统原生 Ctrl+Esc（不再用双击左 Win；原「单按左 Alt」也已删除）。
 ; ============================================================
@@ -512,7 +738,9 @@ $*LWin:: {
 ;     · 轻点（≤130ms，期间没按别的键） = 松开时补发 LShift 轻敲，切换中英文输入法
 ;     · 长按（按住到 130ms，期间没按别的键）= 不用等松开，立刻自动弹出系统开始菜单
 ;     · 左Win + 其他键                  = 普通 Win 组合键照常（F13 已抑制松手弹菜单）
-;     · 左Win + D                       = 弹 Listary（#d 里注入 LWin up 后发 ^!j）
+;     · 左Win + S                       = 弹 Listary（#s 里注入 LWin up 后发 ^!j）
+;     · 左Win + D                       = 字母提示点击 Shortcat（2026-12-30 从 #+h 改来）
+;     · 左Win + Ctrl + F                = 切换实时新闻 switchTorealnews（2026-12-30 从左Win+D 改来）
 ;     · 左Win + F                       = 切回同花顺 switchToTHS
 ;     · 开始菜单开着时按左 Win          = 原生关闭开始菜单，不切输入法
 ;   另：Ctrl+Esc 原生也能打开开始菜单（不再用双击左 Win）。
@@ -522,14 +750,17 @@ $*LWin:: {
 
 LWIN_TAP_MAX_MS := 130     ; 左Win 轻点（切输入法）最长按住时长；超过按「长按」处理：打开开始菜单
 g_lwinDownTick := 0
-g_lwinHeld := false        ; 物理左Win是否正按着（Win+D 热键条件用）
-g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+D 弹出 Listary
+g_lwinHeld := false        ; 物理左Win是否正按着（Win+S 热键条件用）
+g_lwinListaryFired := false ; 本次左 Win 按住是否已通过 Win+S 弹出 Listary
 g_lwinSwallowed := false   ; 本次左 Win 按下被 #HotIf g_winFPending 的 $*LWin 吞掉，松开放空
 g_lwinStartOpen := false   ; 按下左Win时开始菜单是否已经开着
 g_lwinLongOpened := false  ; 本次长按是否已经由 130ms 定时器自动弹出了开始菜单
 g_lwinInjecting := false   ; 正在补发 LWin up 等按键：忽略自己注入触发的 $*LWin Up
 g_lwinPriorAtDown := ""    ; 按下左Win前的 A_PriorKey（用于判断按住期间是否又按过别的键）
 g_lwinCombo := false       ; 本次左Win按住期间触发过 Win 组合热键（长按定时器不弹菜单）
+g_lwinScTap := false       ; 提示层(#d)显示中按下左Win 收起了提示层：轻点松开只算关提示层，不补 LShift 切输入法
+g_lwinScClosed := false    ; 本次左Win 按下时收起了提示层：随后按 d（#d）只算收起提示层，不再重开
+g_lwinSeq := 0             ; 左Win 按下序号（每次 *LWin 按下 +1）：作废上一次组合键留下的「菜单晚到」兜底定时器
 
 IsStartLikeWindow(h) {
     buf := Buffer(512, 0)
@@ -539,25 +770,114 @@ IsStartLikeWindow(h) {
     buf2 := Buffer(1024, 0)
     DllCall("GetWindowTextW", "Ptr", h, "Ptr", buf2, "Int", 512)
     ttl := StrGet(buf2, "UTF-16")
-    return (ttl = "开始" || ttl = "搜索" || ttl = "Start" || ttl = "Search")
+    return (ttl = "开始" || ttl = "启动" || ttl = "搜索" || ttl = "Start" || ttl = "Search")
 }
 
-~*LWin:: {
-    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, g_lwinPriorAtDown, g_lwinCombo, LWIN_TAP_MAX_MS
-    if (g_lwinSwallowed || g_lwinHeld || g_lwinInjecting)   ; 长按自动重复/自己注入：忽略
+; 开始菜单整屏窗口（StartMenuExperienceHost 的 CoreWindow，标题「启动」/「开始」/「Start」）。
+; 长按左Win 弹出菜单时，前台往往是 SearchApp.exe 的「搜索」小窗（只有搜索框 + 2 个按钮），
+; 固定磁贴、所有应用、最近添加等可点项都在这个整屏窗口的 UIA 树里。
+; ★ Win11 的这个窗口 EnumWindows 枚举不到（不在普通顶层窗口层级里），只能从 UIA 桌面根元素的
+;   子元素里找（IUIAutomation::GetRootElement vtable 5 → FindAll(TreeScope_Children=2)）。
+; 没开着返回 0。
+; 任务栏窗口句柄：主任务栏 Shell_TrayWnd + 副屏 Shell_SecondaryTrayWnd
+ScTaskbarHwnds() {
+    out := []
+    for cn in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        h := DllCall("FindWindowW", "wstr", cn, "ptr", 0, "ptr")
+        if (h)
+            out.Push(h)
+    }
+    return out
+}
+
+ScFindStartMenuWindow() {
+    ; ★ 不用 UIA 枚举桌面根元素的所有子窗口（IUIAutomation::FindAll(TreeScope_Children)）：
+    ;   那会逐个跨进程询问所有顶层窗口的 UIA 提供者，实测 0.5~60 秒不等（某窗口的提供者不应答时会卡几十秒）；
+    ;   期间主线程被卡死：热键全哑、LWin up 处理不了 → 左Win 卡在按下状态、#d 迟迟不出层。
+    ;   Win11 的开始菜单整屏窗口是 StartMenuExperienceHost 的 CoreWindow（标题「启动」/「开始」/「Start」），
+    ;   窗口对象常驻，只是关着时被 DWM cloak（DWMWA_CLOAKED=2）、开着时 =0 → FindWindow + cloak 判断，0ms。
+    best := 0, bestA := 0
+    for ttl in ["启动", "开始", "Start"] {
+        h := DllCall("FindWindowW", "wstr", "Windows.UI.Core.CoreWindow", "wstr", ttl, "ptr")
+        ; ★ 已 SW_HIDE 的菜单窗口 cloak=0 但 IsWindowVisible=0（点任务栏/托盘箭头后可能残留），
+        ;   只判 cloak 会误把它当开着的开始菜单，抢走托盘溢出浮窗的自动高亮
+        if (!h || ScWinCloaked(h) || !DllCall("IsWindowVisible", "ptr", h, "int"))
+            continue
+        rc := Buffer(16, 0)
+        a := 0
+        if DllCall("GetWindowRect", "ptr", h, "ptr", rc, "int")
+            a := (NumGet(rc, 8, "int") - NumGet(rc, 0, "int")) * (NumGet(rc, 12, "int") - NumGet(rc, 4, "int"))
+        if (a > bestA)
+            best := h, bestA := a
+    }
+    if (best)
+        return best
+    ; 兜底：前台本身就是开始菜单类窗口（如只开了搜索面板）→ 用前台
+    fg := DllCall("GetForegroundWindow", "ptr")
+    if (fg && IsStartLikeWindow(fg) && !ScWinCloaked(fg))
+        return fg
+    return 0
+}
+
+; 窗口是否被 DWM cloak（UWP/CoreWindow 关着时 IsWindowVisible 仍为 true，只能用 cloak 判断实际可见性）
+ScWinCloaked(h) {
+    c := 0
+    if (DllCall("dwmapi\DwmGetWindowAttribute", "ptr", h, "uint", 14, "int*", &c, "uint", 4) = 0)
+        return c != 0
+    return false
+}
+
+; ★ LWin 按下统一走 *LWin（吞掉，不直接放行）：
+;   1) 任务栏缩略图浮窗开着 / 开始菜单开着：吞掉、什么都不补发 ——
+;      · 补发 LWin down 会让系统把缩略图浮窗/开始菜单关掉，随后 #d 根本没东西可标；
+;      · 但吞掉后系统不知道 Win 按着，#d 热键不触发（D 还会漏成文字打进搜索框），
+;        所以这里临时挂裸键热键顶替 # / #^ 组合键（含 d 标菜单项，见 ScLwinTempKeysOn），松手时卸掉；
+;      置 g_lwinStartOpen=true，松手走 $*LWin Up 的 startOpen 分支（配了组合键不关提示层）。
+;   2) 其它：补发 LWin down 放行给系统（原生 Win 组合键照常），再发 F13 防松手弹开始菜单。
+;   （曾用 #HotIf 变体区分，实测会让 AHK 钩子把后续按键卡住：Esc 关不掉菜单、#d 不触发 —— 别再用。）
+*LWin:: {
+    global g_lwinHeld, g_lwinDownTick, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, g_lwinPriorAtDown, g_lwinCombo, LWIN_TAP_MAX_MS, g_lwinSeq, g_lwinScTap, g_lwinScClosed
+    global g_scActive
+    if (g_lwinSwallowed || g_lwinHeld || g_lwinInjecting) {   ; 长按自动重复/自己注入：忽略
         return
+    }
     g_lwinHeld := true
+    g_lwinSeq += 1
     g_lwinDownTick := A_TickCount
     g_lwinPriorAtDown := A_PriorKey
     g_lwinLongOpened := false
     g_lwinCombo := false
-    g_lwinStartOpen := IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
-    if (g_lwinStartOpen)
-        return                       ; 开始菜单开着：不注入 F13，原生 Win 点击会关闭菜单
+    g_lwinScTap := false
+    g_lwinScClosed := false
+    if (g_scActive) {
+        ; 字母提示层（#d）显示中按左Win：左Win 就是 Win 组合键修饰键（用户要求：按住左Win 再按任何键都算 Win 组合键，
+        ; 不能只认目前用到的 # 组合键）。直接收起提示层（ScClose 会停掉 InputHook，否则它优先于热键吃键），
+        ; 然后照常把左Win 放行给系统 → 后续 Win+任意键 走脚本 # 热键 / 系统原生 Win 组合键，与平时完全一致，
+        ; 以后新增 Win 组合键也不用改这里。左Win 不再用于左键点击标签（右键仍是 Ctrl+字母）。
+        ScClose(true)
+        g_lwinScTap := true
+        g_lwinScClosed := true
+    }
+    if (ScThumbFlyoutVisible() || IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))) {
+        g_lwinStartOpen := true
+        ; 吞掉左Win 期间挂临时裸键热键顶替 # / #^ 组合键（含 d = 标菜单项，见 ScLwinTempKeysOn）
+        ScLwinTempKeysOn()
+        return
+    }
+    SendInput "{Blind}{LWin down}"
+    g_lwinStartOpen := false
     ; F13 是无绑定功能键：让系统认为按住 Win 期间按过别的键，松手不弹开始菜单
     SendInput "{Blind}{F13}"
     ; 按住到 130ms 还没松开（且期间没按别的键）就自动弹开始菜单，不用等松开
     SetTimer(OnLWinLongHold, -LWIN_TAP_MAX_MS)
+}
+
+; （原 ScOnSwallowedD 已被通用临时热键 ScLwinTempKeysOn 取代：裸 d 经 ScLwinTempDispatch → WinCombo("d")）
+
+; 任务栏缩略图浮窗是否正显示
+ScThumbFlyoutVisible() {
+    th := DllCall("FindWindowW", "wstr", "TaskListThumbnailWnd", "ptr", 0, "ptr")
+    return th && DllCall("IsWindowVisible", "ptr", th, "int")
 }
 
 AnyOtherKeyDown() {
@@ -573,106 +893,109 @@ AnyOtherKeyDown() {
 }
 
 OnLWinLongHold() {
-    global g_lwinHeld, g_lwinLongOpened, g_lwinStartOpen, g_lwinListaryFired, g_lwinSwallowed, g_lwinPriorAtDown, g_lwinCombo
-    if (!g_lwinHeld || g_lwinLongOpened || g_lwinStartOpen || g_lwinListaryFired || g_lwinSwallowed || g_lwinCombo)
+    global g_lwinHeld, g_lwinLongOpened, g_lwinStartOpen, g_lwinListaryFired, g_lwinSwallowed, g_lwinPriorAtDown, g_lwinCombo, g_scActive, g_lwinInjecting, g_lwinRestoreT0, g_lwinRestoreTries
+    if (!g_lwinHeld || g_lwinLongOpened || g_lwinStartOpen || g_lwinListaryFired || g_lwinSwallowed || g_lwinCombo) {
         return
+    }
+    ; 字母提示层（#d）开着/正在打开：长按左Win 只关闭提示层，不弹开始菜单、不切输入法
+    ; （提示层显示中按住左Win+字母是右键点击，这条路径不挂长按定时器；万一撞上也不关）
+    if (g_scActive) {
+        if (!g_scWinDown)
+            ScClose(true)
+        return
+    }
     ; 期间按过别的键 = 组合键，不弹开始菜单（按住中看 AsyncKeyState；已松开的看 A_PriorKey 是否变化）
     pk := A_PriorKey
-    if (pk != "" && pk != "LWin" && pk != g_lwinPriorAtDown)
-        return
-    if AnyOtherKeyDown()
-        return
-    g_lwinLongOpened := true
-    ; 用 UIA 直接 Invoke 任务栏「开始」按钮：全程不碰键盘状态，Win 逻辑按下状态不断，
-    ; 慢按组合键时不存在「Win 被临时释放」的空窗期。
-    uiaOk := OpenStartMenuViaUIA()
-    if uiaOk {
-        ; UIA Invoke 是跨进程调用，菜单异步弹出：等它真正到前台再返回，
-        ; 这样期间按下的组合键热键（排队等主线程）之后能看到菜单已开并关掉它；
-        ; 若组合键已经抢在前面执行完（g_lwinCombo），这里把刚弹出的菜单关掉，别盖住目标窗口。
-        Loop 12 {
-            if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
-                break
-            Sleep 15
-        }
-        if (g_lwinCombo) {
-            if IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
-                SendInput "{Esc}"
-        }
+    if (pk != "" && pk != "LWin" && pk != g_lwinPriorAtDown) {
         return
     }
-    ; 兜底（UIA 失败时）：物理 Win 还按着，先补 LWin up 释放，再发 Ctrl+Esc 打开开始菜单（否则是 Win+Ctrl+Esc 无效）
+    if AnyOtherKeyDown() {
+        return
+    }
+    ; 上次点任务栏项把开始菜单 CoreWindow 留在 SW_HIDE：先还原它，此时菜单已经打开，别再发 Ctrl+Esc 把它切关
+    if (ScUnhidePendingStart()) {
+        g_lwinLongOpened := true
+        return
+    }
+    g_lwinLongOpened := true
+    ; ★ 打开开始菜单必须零阻塞：纯按键注入，主线程立刻返回（不阻塞热键/钩子）。
+    ;   1) 先补 LWin up 释放系统 Win 状态（否则 Ctrl+Esc 会变成 Win+Ctrl+Esc，无效），再 Ctrl+Esc 打开开始菜单；
+    ;   2) 30ms 后由 OnLWinLongHoldRestore 补 LWin down + F13 恢复 Win 按下状态（否则慢按 Win+空格 等热键不触发）。
+    ;      注意不能和 Ctrl+Esc 塞进同一条 SendInput：LWin down 太早生效会让系统把 Ctrl+Esc 当成
+    ;      Win+Ctrl+Esc 丢掉 → 菜单时开时不开（实测竞态）。
+    ; ★ 踩过的坑（别再走）：
+    ;   · 主线程同步 UIA Invoke 点任务栏「开始」按钮：跨进程阻塞 0.03~2s → 热键排队 = 慢按组合键延迟；
+    ;   · CreateThread + CallbackCreate "F" 开工作线程跑 UIA：在非 AHK 线程执行脚本代码破坏 AHK 堆 →
+    ;     0xc0000374 堆损坏崩溃（实测崩过一次）；
+    ;   · 另起 AHK 子进程当助手：偶发秒退、退出码 5，脚本一行不跑。
+    ; ★ 两条 SendInput 之间不 Sleep：Sleep 会泵消息让 $*LWin Up 线程插进来，
+    ;   两次 Ctrl+Esc 互相抵消（菜单最终不开）。输入队列本身按序处理 LWin up → Ctrl+Esc。
     g_lwinInjecting := true
-    SendInput "{Blind}{LWin up}{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+    SendInput "{Blind}{LWin up}"
+    SendInput "{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
     g_lwinInjecting := false
-    ; 菜单弹出后恢复 AHK 逻辑 Win 按下状态：否则慢按 Win+空格 时 #Space 热键不触发，空格会被输入到搜索框。
-    ; 用定时器而不是 Sleep：避免这期间物理松手被 g_lwinInjecting 吞掉导致状态卡住。
-    SetTimer(OnLWinLongHoldRestore, -30)
+    g_lwinRestoreT0 := A_TickCount
+    g_lwinRestoreTries := 0
+    ; ★ 不能固定 5ms 后就补 LWin down：Ctrl+Esc 打开菜单是异步的，补太早会把还没生效的
+    ;   Ctrl+Esc 冲掉（表现就是「按住 1.5s 都不弹、松手才弹」）。轮询等菜单真出现再补。
+    SetTimer(OnLWinLongHoldRestore, 15)
 }
 
-; 通过 UIA 调用任务栏「开始」按钮的 Invoke 打开开始菜单/搜索面板。
-; ★ 不注入任何键盘事件：系统和 AHK 的 Win 状态全程保持按下，不会出现临时释放 Win 的空窗期
-;   （空窗期里按组合键：字母会被输入到搜索框，或 Win+F 掉成系统原生反馈中心）。
-OpenStartMenuViaUIA() {
-    pTray := 0, pCond := 0, pElem := 0, pPat := 0, bstr := 0
-    try {
-        pUIA := SkUIACreate()
-        if !pUIA
-            return false
-        trayHwnd := DllCall("FindWindowW", "wstr", "Shell_TrayWnd", "ptr", 0, "ptr")
-        if !trayHwnd
-            return false
-        ; IUIAutomation::ElementFromHandle（vtable 6）
-        hr6 := DllCall(SkVtbl(pUIA, 6), "ptr", pUIA, "ptr", trayHwnd, "ptr*", &pTray, "int")
-        if (hr6 != 0 || !pTray)
-            return false
-        bstr := DllCall("oleaut32\SysAllocString", "wstr", "Start", "ptr")
-        v := Buffer(24, 0)
-        NumPut("ushort", 8, v, 0)        ; VT_BSTR
-        NumPut("ptr", bstr, v, 8)
-        ; IUIAutomation::CreatePropertyCondition（vtable 23），UIA_ClassNamePropertyId = 30012
-        hrCond := DllCall(SkVtbl(pUIA, 23), "ptr", pUIA, "int", 30012, "ptr", v, "ptr*", &pCond, "int")
-        if (hrCond != 0 || !pCond)
-            return false
-        ; IUIAutomationElement::FindFirst（vtable 5），TreeScope_Descendants = 4
-        hr5 := DllCall(SkVtbl(pTray, 5), "ptr", pTray, "int", 4, "ptr", pCond, "ptr*", &pElem, "int")
-        if (hr5 != 0 || !pElem)
-            return false
-        ; IUIAutomationElement::GetCurrentPattern（vtable 16），UIA_InvokePatternId = 10000
-        hr16 := DllCall(SkVtbl(pElem, 16), "ptr", pElem, "int", 10000, "ptr*", &pPat, "int")
-        if (hr16 != 0 || !pPat)
-            return false
-        ; IUIAutomationInvokePattern::Invoke（vtable 3）
-        hr := DllCall(SkVtbl(pPat, 3), "ptr", pPat, "int")
-        return (hr = 0)
-    } catch {
-        return false
-    } finally {
-        if pPat
-            DllCall(SkVtbl(pPat, 2), "ptr", pPat, "int")
-        if pElem
-            DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")
-        if pCond
-            DllCall(SkVtbl(pCond, 2), "ptr", pCond, "int")
-        if pTray
-            DllCall(SkVtbl(pTray, 2), "ptr", pTray, "int")
-        if bstr
-            DllCall("oleaut32\SysFreeString", "ptr", bstr)
-    }
-}
+g_lwinRestoreT0 := 0
+g_lwinRestoreTries := 0
 
 OnLWinLongHoldRestore() {
-    global g_lwinHeld, g_lwinLongOpened
-    if (!g_lwinHeld || !g_lwinLongOpened)
+    global g_lwinHeld, g_lwinLongOpened, g_lwinInjecting, g_lwinRestoreT0, g_lwinRestoreTries, g_scUnhideRetry
+    if (!g_lwinHeld || !g_lwinLongOpened) {
+        SetTimer(OnLWinLongHoldRestore, 0)
         return          ; 期间已经松手或触发了组合键
-    ; 末尾补 F13：让系统认为这轮 Win 按下期间按过别的键，松手时不会把已弹出的开始菜单当成 Win 点击切掉。
+    }
+    ; 一开始就排自动高亮等待（内部自己等菜单到前台，最多 900ms），
+    ; 不等本函数 400ms 兜底结束，缩短「长按 → 出字母」的延迟
+    ScLongHoldAutoHlSchedule()
+    menu := IsStartLikeWindow(DllCall("GetForegroundWindow", "ptr"))
+    ; 菜单没出来且已过 180ms：补发一次 Ctrl+Esc（只重试一次）
+    if (!menu && A_TickCount - g_lwinRestoreT0 >= 180 && g_lwinRestoreTries < 1) {
+        g_lwinRestoreTries += 1
+        g_lwinInjecting := true
+        SendInput "{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+        g_lwinInjecting := false
+    }
+    ; 菜单出现了，或 400ms 兜底超时：补 LWin down + F13 恢复 Win 按下状态
+    if (!menu && A_TickCount - g_lwinRestoreT0 < 400)
+        return
+    SetTimer(OnLWinLongHoldRestore, 0)
+    g_lwinInjecting := true
     SendInput "{Blind}{LWin down}{F13}"
+    g_lwinInjecting := false
+    ; Ctrl+Esc 已解开 DWM cloak 后，清掉上次点任务栏项留下的 SW_HIDE（否则菜单不画出来）
+    g_scUnhideRetry := 0
+    ScUnhideStartAfterCtrlEsc()
 }
 
+
 $*LWin Up:: {
-    global g_lwinDownTick, g_lwinHeld, g_lwinListaryFired, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, LWIN_TAP_MAX_MS
-    if (g_lwinInjecting)
+    global g_lwinDownTick, g_lwinHeld, g_lwinListaryFired, g_lwinSwallowed, g_lwinStartOpen, g_lwinLongOpened, g_lwinInjecting, LWIN_TAP_MAX_MS, g_scActive, g_lwinCombo
+    global g_lwinScTap
+    SetTimer(OnLWinLongHoldRestore, 0)   ; 已松手：不再补注入 LWin down / 重试 Ctrl+Esc
+    if (g_lwinInjecting) {
         return
+    }
+    ; 卸掉「吞掉 LWin 时顶替 # / #^ 组合键」的临时热键（没挂也无妨）
+    ScLwinTempKeysOff()
+    ; ★ 补住 130ms 定时器与 LWin Up 的竞态：按住刚过 130ms 时 AHK 定时器可能被
+    ;   其它定时器/UIA 调用拖慢几毫秒，LWin Up 先到 → OnLWinLongHold 看到 held=0 直接放弃，
+    ;   只能靠系统原生 Win 松开弹菜单（用户看到「按着不弹、放开才弹」）。
+    ;   补发 LWin up 之前先补判一次：纯长按且已超过 130ms 就直接走长按弹菜单。
+    if (!g_lwinLongOpened && !g_lwinCombo && !g_lwinStartOpen && !g_lwinSwallowed
+        && !g_lwinListaryFired && g_lwinHeld && (A_TickCount - g_lwinDownTick >= LWIN_TAP_MAX_MS)) {
+        upk := A_PriorKey
+        if ((upk = "" || upk = "LWin" || upk = "LWin Up" || upk = "F13") && !AnyOtherKeyDown()) {
+            OnLWinLongHold()
+            g_lwinHeld := false   ; 让 -5ms 的 OnLWinLongHoldRestore 直接返回，不再注入 LWin down
+        } else {
+        }
+    }
     ; 显式补发 LWin up：长按自动重复后物理松开时，系统可能仍认为 Win 按着，
     ; 之后再按 H 会变成 Win+H 打开听写。无条件补一次，确保系统/AHK 都清掉 Win 按下状态。
     SendInput "{Blind}{LWin up}"
@@ -689,22 +1012,89 @@ $*LWin Up:: {
     if (g_lwinLongOpened) {          ; 长按定时器已经弹出了开始菜单：松手不做任何补发
         g_lwinLongOpened := false
         g_lwinHeld := false
-        ; 长按自动重复的 Win 按下可能让系统在松手时把菜单又切回去；稍等确认菜单还在，不在就补开
-        Sleep 60
-        if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr"))
+        ; ★ 只有「纯长按」（按住期间没按别的键）且菜单没在前台时才补 Ctrl+Esc 兜底（Ctrl+Esc 注入失败时）。
+        ;   长按期间按了组合键（如 Win+E）：菜单是 130ms 长按弹的，Explorer 是组合键打开的并已接管前台，
+        ;   松手时前台不是菜单 → 以前会误判「菜单没开出来」再补一个 Ctrl+Esc，把刚关掉的菜单又打开
+        ;   = 用户看到的「Win+E 后松手系统菜单没收回」（偶发：只在按住超过 130ms 时）。
+        pk := A_PriorKey
+        pure := (pk = "" || pk = "LWin" || pk = "LWin Up" || pk = "F13")
+        ; 长按期间按了别的键、且不是本脚本的热键（如 Win+E 开资源管理器、Win+R）：
+        ; 菜单是长按弹出来的并一直占着前台，Explorer 开在菜单后面，系统不会自己收菜单 →
+        ; 松手时补一个 Esc 把菜单收掉（用户看到的就是「Win+E 后松手菜单没收回」）。
+        ; 本脚本的热键（#c/#x…）走 MarkWinCombo，早已关掉菜单并切好窗口，这里 fg 不是菜单就不会发。
+        if (!pure) {
+            if (!g_scActive && IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")))
+                SendMenuEsc()
+            return
+        }
+        ; 提示层正开在开始菜单上（#d 标菜单项，真菜单被藏起来换成快照）：别动
+        if (g_scActive)
+            return
+        ; ★ 纯长按：菜单要保持打开。但松手时补发的 LWin up 会被 shell 当成「又按了一下 Win」，
+        ;   把刚弹出的菜单关掉（多数时候如此；旧代码是等 50ms 再看一眼、不在就补 Ctrl+Esc，
+        ;   撞上「菜单还没被关掉」的瞬间就漏补 → 用户看到的就是「长按左Win 菜单不弹/闪一下就没了」）。
+        ;   → 松手后每 6ms 盯 60ms：菜单一掉立刻 Ctrl+Esc 重开（最多 3 次），菜单稳住 60ms 才算成功。
+        Loop 3 {
+            t0 := A_TickCount
+            closed := false
+            while (A_TickCount - t0 < 60) {
+                ; 自动高亮（快照模式）已经或正在把真菜单 SW_HIDE 起来画图 —— 这不是菜单掉了，
+                ; 绝不能补 Ctrl+Esc（会把菜单切关 = 用户看到的「闪一下」）
+                if (g_scActive && g_scStartMenu) {
+                    ScRehideStartMenu()
+                    ScLongHoldAutoHlSchedule()
+                    return
+                }
+                if !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")) {
+                    closed := true
+                    break
+                }
+                Sleep 6
+            }
+            if (!closed) {
+                ScLongHoldAutoHlSchedule()
+                return
+            }
             SendInput "{Ctrl down}{Esc down}{Esc up}{Ctrl up}"
+            ; 等菜单重新到前台（最多 250ms）再进入下一轮稳定性检查
+            t1 := A_TickCount
+            while (A_TickCount - t1 < 250 && !IsStartLikeWindow(DllCall("GetForegroundWindow", "Ptr")))
+                Sleep 6
+        }
+        ScLongHoldAutoHlSchedule()
         return
     }
     g_lwinHeld := false
     startOpen := g_lwinStartOpen
     g_lwinStartOpen := false
-    if (startOpen)
+    if (startOpen) {
+        ; 提示层开在开始菜单上时：只有「纯轻点左Win」（没配组合键，如 Win+D）才收起提示层；
+        ; Win+D 的 Win 松开不能关（那一下刚把提示层打开）
+        if (g_scActive && !g_lwinCombo) {
+            ScClose(true)
+            return
+        }
+        ; 没开提示层的纯轻点：开始菜单/缩略图浮窗的 LWin 按下被我们吞掉了（系统没收到），
+        ; 这里补一个 Esc 把菜单/浮窗关掉，跟原生「点一下 Win 关菜单」一致
+        if (!g_scActive && !g_lwinCombo && (A_PriorKey = "LWin" || A_PriorKey = "LWin Up"))
+            SendMenuEsc()
         return
+    }
     dur := A_TickCount - g_lwinDownTick
     if (dur < 0 || dur > 3000)
         dur := 0
     ; 期间没按过别的键且是轻点：补发 LShift 轻敲切换中英文输入法
     if (A_PriorKey = "LWin" && dur <= LWIN_TAP_MAX_MS) {
+        ; 字母提示层（#d）开着/正在打开：左Win 轻点 = 关闭提示层，不切输入法（2026-12-31 用户要求）
+        if (g_scActive) {
+            ScClose(true)
+            return
+        }
+        ; 提示层显示中按下左Win：按下时已 ScClose 收起提示层 → 轻点松开只算关提示层，不补 LShift 切输入法
+        if (g_lwinScTap) {
+            g_lwinScTap := false
+            return
+        }
         SendInput "{Blind}{LShift down}"
         Sleep 40
         SendInput "{Blind}{LShift up}"
@@ -721,8 +1111,8 @@ $*LWin Up:: {
 ;         · Shift 轻敲 = 本机微软拼音/五笔的「中英文切换」，用了每按右 Win 就切输入法。
 ;         · Ctrl 轻敲 = 本机「单按 Ctrl→Esc」，经 Deskflow 到 Mac 还会双重 Esc。
 ;         F13 是无绑定功能键，只用来打断开始菜单，不切输入法、不触发 Esc。
-;   · 2026-12-22：删掉「长按 >150ms 弹 Listary」——Listary 改由「左 Win+D」呼出（见下方）。
-;     右 Win+D 不拦截，交给系统原生「显示桌面」。
+;   · 2026-12-22：删掉「长按 >150ms 弹 Listary」——Listary 改由「左 Win+S」呼出（2026-12-30 与 D 对调，见下方）。
+;     2026-12-30 起 #d 全局改为 Shortcat 字母提示点击，右 Win+D 也走该热键（原生显示桌面被覆盖）。
 ;   · 组合键（RWin+E 等）/ 开始菜单开着：只补发 RWin 松开，照普通 Win 键
 ; ============================================================
 
@@ -749,7 +1139,7 @@ $*RWin::{
 }
 
 $*RWin Up::{
-    global g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, g_rwinPriorKey
+    global g_rwinStartOpenAtDown, g_rwinHeld, g_rwinInjecting, g_rwinPriorKey, g_scActive
     if (g_rwinInjecting)
         return
     if (!g_rwinHeld)
@@ -769,7 +1159,13 @@ $*RWin Up::{
     Sleep 40
     SendInput "{Blind}{RWin up}"
     Sleep 40
-    SendInput "{Esc}"
+    if (g_scActive) {
+        ; 字母提示层（Shortcat）显示中：右Win 单按 = Esc，直接收起（连高亮中的右键菜单一起关掉）。
+        ; 注入的 Esc 在 $*RWin Up 热键线程里收不到自己的 InputHook（同 Ctrl 轻敲，2026-12-30）。
+        ScClose(true)
+    } else {
+        SendInput "{Esc}"
+    }
     g_rwinInjecting := false
 }
 
@@ -783,16 +1179,16 @@ $*RWin Up::{
 
 
 ; ============================================================
-; 左Win+D = 弹 Listary 搜索框（2026-12-22，替代原「右Win 长按弹 Listary」）
-;   · 用 #HotIf GetKeyState("LWin","P") 限定：只有【左 Win 物理按着】时 #d 热键才生效。
-;     ★ 必须用 #d（Win+D 组合热键），不能用裸 d：脚本注入了 {Blind}{LWin down}，
-;       AHK 逻辑上 Win 是按着的，裸 d 要求无修饰键、根本不触发（2026-12-22 踩过）。
-;     #d 触发时吞掉 D（不传给系统），原生 Win+D「显示桌面」在左 Win 期间不会触发。
-;   · 右 Win 按着时 #HotIf 条件为假 -> #d 不生效，D 正常传给系统 -> 右 Win+D 保持原生「显示桌面」。
+; 左Win+S = 弹 Listary 搜索框（2026-12-22 原为左Win+D；2026-12-30 与 左Win+D 对调）
+;   · 用 #HotIf g_lwinHeld 限定：只有【左 Win 物理按着】时 #s 热键才生效。
+;     ★ 必须用 #s（Win+S 组合热键），不能用裸 s：脚本注入了 {Blind}{LWin down}，
+;       AHK 逻辑上 Win 是按着的，裸 s 要求无修饰键、根本不触发（2026-12-22 踩过）。
+;     #s 触发时吞掉 S（不传给系统），原生 Win+S「系统搜索」在左 Win 期间不会触发。
+;   · 右 Win 按着时 #HotIf 条件为假 -> #s 不生效，S 正常传给系统 -> 右 Win+S 保持原生「系统搜索」。
 ;   · 流程：注入 LWin up（松开 Win，让 Listary 能收到 ^!j）-> 发 ^!j 弹出
 ;     -> 置 g_lwinListaryFired，$*LWin Up 里直接返回不补发 LShift。
 ;   · ★ 不要加「前台是 Listary 就先 Esc」的预处理：实测手动 Ctrl+Alt+J 每次都能弹，
-;     那段多余 Esc 反而导致「按 Esc 关掉后 Win+D 不弹」（关掉后 Listary 隐藏窗口仍在前台，
+;     那段多余 Esc 反而导致「按 Esc 关掉后 Win+S 不弹」（关掉后 Listary 隐藏窗口仍在前台，
 ;     多余 Esc 破坏状态，紧跟的 ^!j 失效）。2026-12-22 踩过。
 ;   · ★ 为什么先松开 Win：历史实测 Win 按着时发 ^!j，系统当成 Win+Ctrl+Alt+J，
 ;     Listary 的 RegisterHotKey 匹配不上（收不到 WM_HOTKEY）。
@@ -804,13 +1200,24 @@ $*RWin Up::{
 ; 左Win 按住期间系统自动重复发送的 Win 按下事件：吞掉不传给系统，
 ; 否则长按自动弹出开始菜单后，松手那一下会被系统当成 Win 点击把菜单关掉（再被补开，多弹一次）。
 $*LWin:: return
-#d:: {
-    global g_lwinHeld, g_lwinListaryFired, g_lwinCombo
-    ; 必须是左 Win 按住（右 Win+D 不拦截，交给系统原生显示桌面）
+; 2026-12-30：左Win+D 已取消（改为全局 #d = Shortcat 字母提示点击）；切换实时新闻移到全局 #^f
+#s::LWinListary()
+#HotIf
+
+; 左Win+S 的实际动作（#s 和开始菜单开着时被吞掉左Win后的临时裸 s 共用）
+LWinListary() {
+    global g_lwinHeld, g_lwinListaryFired, g_lwinCombo, g_scActive
+    ; 必须是左 Win 按住（右 Win+S 不拦截，交给系统原生搜索）
     if (!g_lwinHeld)
         return
     g_lwinCombo := true
     g_lwinListaryFired := true
+    ; 字母提示层（#d）显示中按 Win+S：先收起提示层再弹 Listary
+    if (g_scActive)
+        ScClose(true)
+    ; 慢按 Win+S（左Win 按久了才按 S）：长按定时器已经/正在弹出开始菜单，先把它关掉，
+    ; 否则 Listary 弹出来后开始菜单还留在后面（不阻塞，晚到的菜单由 ScWinComboMenuGuard 兜底）
+    ScCloseStartIfCombo()
     ; 松开 Win（让 Listary 收到 ^!j）；按下时已补过 F13，松手不会弹开始菜单
     SendInput "{Blind}{LWin up}"
     Sleep 50
@@ -819,7 +1226,6 @@ $*LWin:: return
     ; 主动复位，避免依赖物理松手事件（物理松手时 $*LWin Up 会因 g_lwinListaryFired 直接返回）
     g_lwinHeld := false
 }
-#HotIf
 
 
 ; Win+A 切回 WorkBuddy（2026-12-29 从 Win+Esc 改过来；2026-12-24 加固 v3：SetWindowPos 强制提到 TOPMOST 最顶）
@@ -1035,7 +1441,15 @@ SkFocusThiefs := Map(
 
 ; gg → 顶部
 ~g:: {
-    global SkEnabled, SkLastG, SkTimeoutMs, SkGWin, SkLastGoodWin
+    global SkEnabled, SkLastG, SkTimeoutMs, SkGWin, SkLastGoodWin, g_lwinStartOpen, g_lwinHeld, g_scActive
+    ; 开始菜单开着、左Win 被吞掉期间：裸 g 顶替 #g（~g 已占用不能另挂裸 g）
+    if (g_lwinStartOpen && g_lwinHeld) {
+        WinCombo("g")
+        return
+    }
+    ; 字母提示层（#d）显示中：g 是标签字母，不触发 gg 滚动
+    if (g_scActive)
+        return
     if !SkEnabled
         return
     ; ★ Chrome 里不接管 gg：交给 Vimium 自己处理，AHK 只放行、不介入。
@@ -1498,6 +1912,21 @@ SkUIAIntProp(pElem, propId) {
     return NumGet(v, 8, "int")
 }
 
+; GetCurrentPropertyValue 取字符串属性（VT_BSTR）；失败返回 ""
+SkUIAStrProp(pElem, propId) {
+    v := Buffer(24, 0)
+    if (DllCall(SkVtbl(pElem, 10), "ptr", pElem, "int", propId, "ptr", v, "int") != 0)
+        return ""
+    if (NumGet(v, 0, "ushort") != 8)      ; VT_BSTR
+        return ""
+    p := NumGet(v, 8, "ptr")
+    if !p
+        return ""
+    s := StrGet(p, "UTF-16")
+    DllCall("oleaut32\SysFreeString", "ptr", p)
+    return s
+}
+
 ; IUIAutomationScrollPattern::get_CurrentVerticalScrollPercent（vtable 6）
 ; 读不到 / NoScroll 返回 -1
 SkUIAVertPct(pPat) {
@@ -1569,6 +1998,3273 @@ SkUIAIsEditOrUnknown(hwnd := 0) {
     if sawDoc
         return false               ; 重试后仍是 Document → 真的网页正文
     return true                    ; 一直失败 → 保守当编辑态，不滚
+}
+
+; ============================================================
+; Shortcat 式「字母提示点击」：按 Win+D（#d，2026-12-30 原 #+h）把当前窗口里
+; 可点击的元素（按钮/链接/列表项/输入框/菜单项…）用黄色字母标签标出来，
+; 再按对应字母就直接触发它 —— 全程不用碰鼠标。
+;
+; 流程：
+;   1) UIA 从当前前台窗口根元素 FindAll(Descendants) 拿所有元素；
+;   2) 只留「可点击类型」+ 在屏幕上可见 + 未禁用 + 在窗口范围内；
+;   3) 按 从上到下、从左到右 排序，依次分配字母：
+;        ≤26 个 → 全部单字母 a..z；>26 个 → 全部双字母 aa..zz（最多 676 个）
+;        （单字母和双字母不混用，所以输入到完整标签就立即触发 —— 见 ScMatchBuf）
+;   3b) 其它「肉眼可见」的窗口（非当前窗口、未最小化、未被盖住）每个只给 1 个标签
+;        （蓝底），排在当前窗口元素的后面；点它 = 切到那个窗口（见 ScCollectWindows）
+;   4) 建一个全屏分层窗口（WS_EX_LAYERED + WS_EX_TRANSPARENT +
+;      WS_EX_NOACTIVATE + WS_EX_TOPMOST），用 GDI 画到 32 位 DIB 上再
+;      UpdateLayeredWindow 显示；鼠标点击穿透、不抢焦点；
+;   5) InputHook 接键盘（只收 a-z，Esc 取消，Backspace 删一位）：
+;        输入的前缀能对上某个标签 → 立刻收起标签并触发该元素：
+;          - 优先 UIA 动作：Invoke → SelectionItem.Select → Toggle → Expand
+;          - 都没有（如 Edit）→ 把光标挪到元素中心点一下，再挪回原位
+;        对不上任何标签 → 清空缓冲重新输入；
+;   6) 前台窗口变了（Alt+Tab、点了别的窗口、点了鼠标）→ 自动收起。
+;
+; 为什么用 InputHook 而不是 #HotIf 字母热键：InputHook 在钩子层就把按键吃掉，
+;   不会触发脚本里其它热键（实测 ~g / gg 不会被误触发，也不会把字母打进目标窗口）。
+;
+; ★ 交易软件/微信等 SkBlacklist 里的进程：不给它标元素（误点代价太大），
+;   但仍可标其它可见窗口（切换窗口无风险）。要完全放开就把 ScUseBlacklist 改 false。
+; ★ 标签位置：元素矩形中心；互相重叠时向下挪，挪出屏幕会再夹回来。
+; ★ 其它窗口的标签放在它「没被上层窗口盖住的部分」的最大矩形中心（见 ScCollectWindows）。
+; ★ 实测耗时（3440x1440）：Chrome ~190ms，WorkBuddy ~360ms，资源管理器(153项) ~600ms。
+; ★ UIA 裸调用到的 vtable 序号（0 起）：
+;   IUIAutomation: ElementFromHandle=6, CreateTrueCondition=21
+;   IUIAutomationElement: Release=2, FindAll=6, GetCurrentPropertyValue=10,
+;     GetCurrentPattern=16, get_CurrentBoundingRectangle=43
+;   IUIAutomationElementArray: get_Length=3, GetElement=4
+;   Pattern 的触发方法都是 vtable[3]（Invoke/Select/Toggle/Expand）
+;   ControlType: 50000 Button, 50002 CheckBox, 50003 ComboBox, 50004 Edit,
+;     50005 Hyperlink, 50007 ListItem, 50011 MenuItem, 50013 RadioButton,
+;     50015 Slider, 50016 Spinner, 50019 TabItem, 50024 TreeItem,
+;     50029 DataItem, 50031 SplitButton
+; ============================================================
+
+ScUseBlacklist := false    ; 字母提示点击不启用黑名单（2026-12-30 用户要求：所有应用都标元素）
+                           ; 注：gg 滚动的黑名单（SkEligibleFor 里的 SkBlacklist）不受此开关影响
+
+g_scActive    := false     ; 是否正在显示提示
+g_scWinDown   := false     ; （已不再置 true：提示层中按左Win 现在直接收起提示层并把左Win 放行给系统，见 *LWin::）
+g_scWinUsed   := false     ; 本次按住左Win 期间是否已经按过字母（没按过=轻点左Win 关闭提示层）
+g_scCtrlRight := false     ; 本次输入字母时按着 Ctrl（= 右键点击对应元素，取代原「按住左Win+字母」）
+g_scStartMenu := false     ; 本次提示层标的是开始菜单窗口（前台可能是 SearchApp 的搜索小窗，ScWatch 特殊放行）
+g_scMenuHwnd  := 0         ; 右键弹出菜单窗口（菜单模式：只标菜单里的项，其它窗口各 1 个蓝标签）
+g_scMenuOwner := 0         ; 弹出菜单所属窗口（菜单打开时前台仍是它，ScWatch 放行）
+g_scHiddenStart := 0       ; 开始菜单模式下被暂时藏起来的开始菜单窗口句柄（关提示层时要 ShowWindow 还原）
+g_scHiddenPops := []       ; 开始菜单模式下一起藏起来的 XAML 弹出菜单窗口（右键菜单 Xaml_WindowedPopupClass 小窗）
+g_scCapL := 0, g_scCapT := 0, g_scCapR := 0, g_scCapB := 0   ; 开始菜单模式快照要截的区域（菜单项包围盒）
+g_scTrayHwnd := 0          ; 开始菜单模式下收集任务栏项用的任务栏窗口句柄
+g_scHiddenTray := 0        ; 开始菜单模式下被藏起来的任务栏窗口句柄
+g_scThumbHwnd := 0         ; 任务栏按钮弹出的窗口缩略图浮窗（TaskListThumbnailWnd）句柄
+g_scHiddenThumb := 0       ; 被藏起来的缩略图浮窗句柄
+g_scNeedsStartUnhide := 0  ; 点任务栏项后开始菜单 CoreWindow 留在 SW_HIDE，下次弹菜单/#d 前要先还原
+g_scUnhideRetry := 0       ; ScUnhideStartAfterCtrlEsc 异步等 cloak 解开的重试次数
+g_scHwnd      := 0         ; 覆盖层窗口句柄
+g_scItems     := []        ; [{elem, ct, l, t, r, b, cx, cy, label}]
+g_scBuf       := ""        ; 已输入的前缀
+g_scTarget    := 0         ; 触发时的前台窗口
+g_scWatchMiss := 0         ; 前台窗口连续对不上次数（防抖）
+g_scIH        := 0         ; InputHook
+g_scHdcMem    := 0         ; 画标签用的内存 DC
+g_scHbm       := 0
+g_scOldBmp    := 0
+g_scFont      := 0
+g_scOldFont   := 0
+g_scFontSm    := 0         ; 窄格（同花顺周期页签等 16~24px 小按钮）用的紧凑标签小字号
+g_scVx := 0, g_scVy := 0, g_scVw := 0, g_scVh := 0
+g_scUiaCache := []         ; 自绘窗口 UIA 元素缓存：[{hwnd,x,y,w,h,items:[{ct,l,t,r,b,cx,cy}]}]（最多 4 个）
+g_scPxSrvLast := -100000   ; 上次尝试启动像素助手的时间（节流用）
+
+; 单窗口模式：只把指定窗口（右键菜单、弹出对话框、新开窗口等）当「当前窗口」逐项标字母，
+; 其它所有顶层窗口（含资源管理器主窗）各只给一个蓝标签（点击切过去）。
+ScStartOneWindow(menuHwnd) {
+    global g_scActive, g_scStartMenu, g_scItems, g_scTarget, g_scBuf, g_scIH, g_scWatchMiss, g_scAutoHlActive, g_scCtrlRight
+    g_scAutoHlActive := false
+    g_scCtrlRight := false
+    global g_scMenuHwnd, g_scMenuOwner, g_scTrayHwnd, g_scThumbHwnd, g_scCapL, g_wmMenuHwnd
+    if g_scActive {               ; 再按一次 = 取消
+        ScClose()
+        return
+    }
+    if (!DllCall("IsWindow", "ptr", menuHwnd, "int") || !DllCall("IsWindowVisible", "ptr", menuHwnd, "int"))
+        return
+    g_scStartMenu := false
+    g_scTrayHwnd := 0
+    g_scThumbHwnd := 0
+    g_scCapL := 0
+    g_scMenuHwnd := menuHwnd
+    g_scMenuOwner := DllCall("GetWindow", "ptr", menuHwnd, "uint", 4, "ptr")   ; GW_OWNER
+    if (!g_scMenuOwner || !DllCall("IsWindowVisible", "ptr", g_scMenuOwner, "int"))
+        g_scMenuOwner := DllCall("GetForegroundWindow", "ptr")
+    mr := Buffer(16, 0)
+    DllCall("GetWindowRect", "ptr", menuHwnd, "ptr", mr)
+    ml := NumGet(mr, 0, "int"), mt := NumGet(mr, 4, "int")
+    rr := NumGet(mr, 8, "int"), mb := NumGet(mr, 12, "int")
+    ; ★ 本脚本自绘的托盘菜单：按行几何直接构造 ScItem（gm=命令名），不走 UIA
+    ;   （同进程对自己的 Gui 调 UIA FindAll 有卡死风险；菜单行位置本来就是已知的）
+    if (g_wmMenuHwnd && menuHwnd = g_wmMenuHwnd)
+        items := WmMenuItems()
+    else
+        items := ScCollect(menuHwnd)
+    if (items.Length = 0)
+        items := ScCollectPixels(menuHwnd, [[ml, mt, rr, mb]])
+    for wi in ScCollectWindows(menuHwnd)
+        items.Push(wi)
+    if (items.Length = 0) {
+        ToolTip("没有找到可点击的元素")
+        SetTimer(() => ToolTip(), -900)
+        return
+    }
+    g_scActive := true
+    g_scItems := items
+    g_scTarget := menuHwnd
+    ScAssignLabels()
+    Critical "On"
+    ok := ScShowOverlay()
+    Critical "Off"
+    if (!ok || !g_scActive) {
+        ScClose()
+        return
+    }
+    g_scBuf := ""
+    g_scCtrlRight := false
+    g_scWatchMiss := 0
+    g_scIH := InputHook("T30 M", "{Esc}{Backspace}")
+    g_scIH.OnChar := ScOnChar
+    g_scIH.OnEnd := ScOnEnd
+    g_scIH.Start()
+    SetTimer(ScWatch, 200)
+    if (!g_scActive)
+        ScClose()
+}
+
+ScStart(targetHwnd := 0, fromAuto := false) {
+    global g_scActive, g_scStartMenu, g_scItems, g_scTarget, g_scBuf, g_scIH, g_scWatchMiss, g_scCtrlRight
+    global g_scCapL, g_scCapT, g_scCapR, g_scCapB, g_scTrayHwnd, g_scThumbHwnd
+    global g_scMenuHwnd, g_scMenuOwner, g_scAutoHlActive, g_wmMenuHwnd, g_scLongAutoHlAt, g_scSmTries
+    global g_scStatusText, g_scTargetStatus
+    global ScUseBlacklist, SkBlacklist
+    g_scMenuHwnd := 0
+    g_scMenuOwner := 0
+    g_scAutoHlActive := fromAuto
+    g_scStatusText := ""
+    g_scTargetStatus := ""
+    ; 缩略图浮窗自动重标时不能还原开始菜单 CoreWindow（会盖住缩略图）
+    if (!targetHwnd || targetHwnd != DllCall("FindWindowW", "wstr", "TaskListThumbnailWnd", "ptr", 0, "ptr"))
+        ScUnhidePendingStart()
+    ; 自动重标时若明确传入弹出菜单窗口 → 走菜单模式（菜单项逐个标、其它窗口各 1 个蓝标签）
+    if (targetHwnd && ScIsPopupWindow(targetHwnd)) {
+        ScStartOneWindow(targetHwnd)
+        return true
+    }
+    ; #d 热键时前台是本脚本自绘的托盘菜单：直接走单窗口菜单模式（WmMenuItems，不走 UIA）
+    if (g_wmMenuHwnd && DllCall("GetForegroundWindow", "ptr") = g_wmMenuHwnd) {
+        ScStartOneWindow(g_wmMenuHwnd)
+        return true
+    }
+    if g_scActive {               ; 再按一次 = 取消
+        ScClose(true)
+        return true
+    }
+    ; targetHwnd：自动重标（右键菜单弹出后）指定要标的窗口；0 = 当前前台窗口（#d 热键路径）
+    ; ★ 不能用 WinExist("A")：长按左Win 自动高亮跑在 RunAsync 定时器线程里，
+    ;   开始菜单 Windows.UI.Core.CoreWindow 前台时 WinExist("A") 会返回 0 → 直接 return，
+    ;   菜单弹出却永远不出覆盖层。改用 GetForegroundWindow。
+    hwnd := targetHwnd ? targetHwnd : DllCall("GetForegroundWindow", "ptr")
+    if !hwnd {
+        g_scAutoHlActive := false   ; 不能把自动高亮占位标志留在 true（否则之后长按左Win 永远不再自动高亮）
+        return false
+    }
+    ; 开始菜单（长按左Win 弹出）开着时：#d 要标的是整个菜单里的可点项（固定磁贴/所有应用/搜索框…），
+    ; 它们都在 StartMenuExperienceHost 的整屏窗口里，不在前台的 SearchApp「搜索」小窗里
+    g_scStartMenu := false
+    g_scTrayHwnd := 0
+    g_scThumbHwnd := 0
+    sm := ScFindStartMenuWindow()
+    onlyThumb := false
+    if (sm && (!targetHwnd || targetHwnd = sm || IsStartLikeWindow(targetHwnd))) {
+        hwnd := sm
+        g_scStartMenu := true
+    } else {
+        ; 前台是任务栏按钮弹出的缩略图浮窗（点任务栏 cmd 后那 3 个缩略图）：它也在 band 6，
+        ; 和开始菜单一样走「快照 + 藏窗口」模式；不标任务栏（藏任务栏可能把缩略图带没了）
+        th0 := DllCall("FindWindowW", "wstr", "TaskListThumbnailWnd", "ptr", 0, "ptr")
+        if (th0 && hwnd = th0 && DllCall("IsWindowVisible", "ptr", th0, "int")) {
+            hwnd := th0
+            g_scStartMenu := true
+            onlyThumb := true
+        } else {
+            ; 托盘「显示隐藏图标」溢出浮窗（NotifyIconOverflowWindow）同样在 band 6，
+            ; 普通覆盖层会被它盖住（标签画了却看不见）→ 走快照 + 藏窗口模式
+            ovf := DllCall("FindWindowW", "wstr", "NotifyIconOverflowWindow", "ptr", 0, "ptr")
+            if (ovf && (!targetHwnd || hwnd = ovf) && DllCall("IsWindowVisible", "ptr", ovf, "int")) {
+                hwnd := ovf
+                g_scStartMenu := true
+            }
+        }
+    }
+    ; ★ 前台本身是个小弹出菜单/下拉框（如 xiadan 的 DuiMenuWnd：WS_POPUP 小窗，UIA 只给空 Pane）：
+    ;   这种窗口面积小，ScPixelsWanted 的面积门槛（>=240000）会把它挡掉 → 单独标记，走像素/菜单行检测
+    popupActive := false
+    if (!g_scStartMenu && !IsStartLikeWindow(hwnd)) {
+        pr := Buffer(16, 0)
+        if DllCall("GetWindowRect", "ptr", hwnd, "ptr", pr, "int") {
+            pwx := NumGet(pr, 0, "int"), pwy := NumGet(pr, 4, "int")
+            pww := NumGet(pr, 8, "int") - pwx, pwh := NumGet(pr, 12, "int") - pwy
+        } else
+            pww := 0, pwh := 0
+        if (pww >= 40 && pwh >= 40 && pww <= 600 && pwh <= 800) {
+            st := DllCall("GetWindowLongW", "ptr", hwnd, "int", -16, "uint")
+            exs := DllCall("GetWindowLongPtrW", "ptr", hwnd, "int", -20, "ptr")
+            cbuf := Buffer(128, 0)
+            DllCall("GetClassNameW", "ptr", hwnd, "ptr", cbuf, "int", 64)
+            cn := StrGet(cbuf, "UTF-16")
+            ; ★ 微信托盘右键菜单是 Qt 的 Qt51514QWindowPopupSaveBits：没有 WS_POPUP（style=0x16000000），
+            ;   只有 WS_EX_TOOLWINDOW(0x80) 且类名含 Popup。只判 WS_POPUP 会漏掉它 →
+            ;   面积小又被 ScPixelsWanted 的 240000 门槛挡掉 → UIA 空且像素检测不跑 → 菜单项没有标签
+            if ((st & 0x80000000) || (exs & 0x80) || InStr(cn, "Popup"))
+                popupActive := true
+        }
+    }
+    ; ★ 先占位再收集（2026-12-31）：本函数跑在定时器线程里，收集元素/建覆盖层要 ~0.4s，
+    ;   期间用户若轻点左Win（关闭热键线程会插进来），ScClose 会把 g_scActive 置 false；
+    ;   这里每步之后都检查它，被取消了就把刚收集的元素/刚建的窗口清理掉直接退出，
+    ;   不会再出现「关闭落空、覆盖层照常弹出」的竞态。
+    g_scActive := true
+    try {
+    blocked := false, proc := ""
+    if ScUseBlacklist {
+        try proc := WinGetProcessName("ahk_id " hwnd)
+        if (proc != "" && SkBlacklist.Has(proc))
+            blocked := true
+    }
+    ; 当前窗口被置顶窗口/任务栏盖住的部分不出标签
+    ; （开始菜单模式不扣：SearchApp 搜索小窗在 z 序上盖着菜单右半，但磁贴其实看得见；
+    ;   也不标其它窗口——菜单整屏盖住了它们）
+    parts := g_scStartMenu ? [] : ScVisiblePartsOfActive(hwnd)
+    ; ★ 自绘窗口（同花顺等）的 UIA 元素（菜单栏/窗口按钮）位置固定，但 ScCollect 的 FindAll 要 ~300-400ms：
+    ;   按 hwnd + 窗口矩形 缓存复用（缓存的项没有 UIA 元素指针，点击时用鼠标点中心，见 ScInvokeElem 的 mc 分支）
+    items := []
+    usedHybrid := false
+    if (!blocked) {
+        if (!g_scStartMenu)
+            items := ScUiaCacheGet(hwnd)
+        ; ★ 进文件夹后的自动高亮：文件列表项来自导航探测（g_exProbeItems，已拿到），
+        ;   外壳项（标题栏/功能区/地址栏/导航树/状态栏）复用上次整窗收集的缓存 → 跳过整窗 ScCollect（~125ms）
+        if (items.Length = 0 && fromAuto && !g_scStartMenu) {
+            items := ScExHybridItems(hwnd)
+            if (items.Length > 0)
+                usedHybrid := true
+        }
+        if (items.Length = 0) {
+            items := ScCollect(hwnd)
+            ; ★ 开始菜单刚弹出时 UIA 树可能还没建好：ScCollect 拿到 0 个菜单项。
+            ;   以前不重试 → 只剩后面补的任务栏标签（ba…），菜单项一个标签都没有（实测偶发）。
+            ;   这里等 120ms 重试，最多 4 次（~1.5s），期间被取消（g_scActive=false）立刻停。
+            if (g_scStartMenu) {
+                tries := 0
+                g_scSmTries := 0
+                while (items.Length = 0 && tries < 4 && g_scActive) {
+                    Sleep 120
+                    items := ScCollect(hwnd)
+                    tries += 1
+                    g_scSmTries := tries
+                }
+            }
+            if (!g_scStartMenu && items.Length > 0 && ScPixelsWanted(hwnd, items, parts))
+                ScUiaCachePut(hwnd, items)
+            ; 记下资源管理器的外壳项，供下次进文件夹后的自动高亮复用
+            if (!g_scStartMenu && items.Length > 0 && ScIsExplorerWindow(hwnd))
+                ScExChromePut(hwnd, items)
+        }
+        ; 缩略图浮窗（onlyThumb）的 UIA ListItem 矩形中心比实际预览图偏左 ~50px，
+        ; 标签和点击都会落到浮窗外的桌面上 → 把 cx 修正到预览图横向中心（浮窗右边缘往左 110px）
+        if (onlyThumb && items.Length > 0) {
+            tr := Buffer(16, 0)
+            if DllCall("GetWindowRect", "ptr", hwnd, "ptr", tr, "int") {
+                tx := NumGet(tr, 8, "int") - 110
+                for it in items
+                    it.cx := tx
+            }
+        }
+    }
+    g_scTargetStatus := g_scStatusText
+    if (parts.Length > 0 && items.Length > 0) {
+        kept := []
+        for it in items {
+            if ScPointInParts(it.cx, it.cy, parts)
+                kept.Push(it)
+        }
+        items := kept
+    }
+    ; ★ 自绘界面（同花顺等 UIA 拿不到几个元素的窗口）：UIA 几乎空壳 → 改用像素检测找「可点区域」
+    ;   （Z:\sc_px.py：抓屏幕可见像素 → Canny 轮廓 → 矩形框；只保留完整落在 parts 里的框，
+    ;     被别的窗口挡住的部分不处理；不做 OCR，框里是什么字不管）
+    ;   只在「UIA 可点元素很少 + 窗口够大 + 内部几乎没有 UIA 元素」时启用（见 ScPixelsWanted），
+    ;   普通窗口（Chrome/资源管理器等 UIA 已够用）不跑像素检测，避免多余标签和延迟
+    if (popupActive ? (items.Length <= 3) : ScPixelsWanted(hwnd, items, parts)) {
+        for it in ScCollectPixels(hwnd, parts) {
+            ; 和 UIA 元素重合的像素框不要（UIA 已经标了）
+            dup := false
+            for ex in items {
+                if (it.cx >= ex.l && it.cx <= ex.r && it.cy >= ex.t && it.cy <= ex.b) {
+                    dup := true
+                    break
+                }
+            }
+            if (!dup)
+                items.Push(it)
+        }
+    }
+    ; ★ 当前窗口之上的同进程弹出菜单/下拉框（如 xiadan 的 DuiMenuWnd，UIA 只给一个空 Pane）：
+    ;   弹窗是独立顶层小窗口，不在主窗的 UIA 树里，主窗可见区又把它的范围扣掉了 → 单独收集
+    ;   （UIA 有内容就用 UIA，否则抓弹窗矩形做像素/菜单行检测；点击走 ScClickAt 点中心）
+    if (!g_scStartMenu && !blocked) {
+        popItems := []
+        for pw in ScPopupWindows(hwnd) {
+            ; 弹出菜单盖住的主窗元素先去掉（如资源管理器详细信息列表整行项横跨菜单区，
+            ; 中心点在菜单左边界上导致可见区过滤没扣掉它们），否则会跟菜单项抢标签
+            kept := []
+            for ex in items {
+                if (ex.cx >= pw[2] && ex.cx <= pw[4] && ex.cy >= pw[3] && ex.cy <= pw[5]) {
+                    if (ex.elem) {
+                        DllCall(SkVtbl(ex.elem, 2), "ptr", ex.elem, "int")
+                        ex.elem := 0
+                    }
+                    continue
+                }
+                kept.Push(ex)
+            }
+            items := kept
+            pitems := ScCollect(pw[1])
+            if (pitems.Length = 0)
+                pitems := ScCollectPixels(pw[1], [[pw[2], pw[3], pw[4], pw[5]]])
+            ; 菜单项之间去重即可：菜单本来就叠在主窗上，坐标必然和底层文件行重合，
+            ; 不能再拿主窗元素当「重复」把菜单项过滤掉
+            for it in pitems {
+                dup := false
+                for ex in popItems {
+                    if (it.cx >= ex.l && it.cx <= ex.r && it.cy >= ex.t && it.cy <= ex.b) {
+                        dup := true
+                        break
+                    }
+                }
+                if (!dup)
+                    popItems.Push(it)
+            }
+        }
+        for it in popItems
+            items.Push(it)
+    }
+    ; ★ 自绘标题栏对话框的「关闭 X」（如 xiadan 的 #32770 弹窗：标题栏是自绘的 ConditionToolBar，
+    ;   UIA 只给空 Pane，像素检测也抓不到细线 X；但窗口里还藏着一个隐藏的 Button 子窗，位置正好是 X 的 32x32 命中区）
+    ;   → 把「隐藏 + 在窗口右上角标题栏区」的 Button 子窗当成关闭按钮补进来（点击用鼠标点它中心）
+    if (!g_scStartMenu && !blocked) {
+        for it in ScHiddenTitleButtons(hwnd, parts) {
+            dup := false
+            for ex in items {
+                if (it.cx >= ex.l && it.cx <= ex.r && it.cy >= ex.t && it.cy <= ex.b) {
+                    dup := true
+                    break
+                }
+            }
+            if (!dup)
+                items.Push(it)
+        }
+    }
+    if (!g_scStartMenu) {
+        for wi in ScCollectWindows(hwnd)
+            items.Push(wi)
+    }
+    if (g_scStartMenu) {
+        ; 开始菜单上弹着 XAML 右键菜单（Xaml_WindowedPopupClass 小窗）时：只标右键菜单里的项
+        ; （菜单后面的磁贴/应用列表被盖住了，再标出来会和菜单项混在一起分不清哪个是菜单项）
+        popOnly := false
+        popItems := []
+        for pw in ScStartPopupWindows() {
+            for it in ScCollect(pw) {
+                it.sm := 1
+                popItems.Push(it)
+            }
+        }
+        ; 快照范围先用「开始菜单所有元素」的包围盒算（整个菜单面板，别把任务栏/桌面也截进去）；
+        ; 即使随后改成只标右键菜单项，底图仍保留完整菜单面板，不会露出后面的桌面
+        g_scCapL := 100000, g_scCapT := 100000, g_scCapR := -100000, g_scCapB := -100000
+        for it in items {
+            if (it.l < g_scCapL)
+                g_scCapL := it.l
+            if (it.t < g_scCapT)
+                g_scCapT := it.t
+            if (it.r > g_scCapR)
+                g_scCapR := it.r
+            if (it.b > g_scCapB)
+                g_scCapB := it.b
+        }
+        if (popItems.Length > 0) {
+            ScReleaseItems(items)
+            items := popItems
+            popOnly := true
+            for it in items {
+                if (it.l < g_scCapL)
+                    g_scCapL := it.l
+                if (it.t < g_scCapT)
+                    g_scCapT := it.t
+                if (it.r > g_scCapR)
+                    g_scCapR := it.r
+                if (it.b > g_scCapB)
+                    g_scCapB := it.b
+            }
+        }
+        ; 托盘溢出浮窗被 SW_HIDE 藏着时对其子控件调 UIA Invoke 有卡死风险 → 一律走「还原后鼠标点中心」
+        ; ★ 必须判本地 hwnd：此时 g_scTarget 还是上一轮的目标（开始菜单 CoreWindow），
+        ;   判它会漏掉 ovfMode，溢出浮窗项就没打上 mc=1
+        ovfMode := false
+        if (g_scStartMenu && hwnd) {
+            oc := Buffer(128, 0)
+            if (DllCall("GetClassNameW", "ptr", hwnd, "ptr", oc, "int", 64)
+                && StrGet(oc, "UTF-16") = "NotifyIconOverflowWindow")
+                ovfMode := true
+        }
+        ; 自己的托盘图标（Shell_NotifyIcon 注册）记个标记 gmi=1（标签导出/测试定位用）
+        trc := WmTrayIconRect()
+        for it in items {
+            it.sm := 1
+            if (ovfMode)
+                it.mc := 1
+            if (trc && it.cx >= trc[1] && it.cx <= trc[3] && it.cy >= trc[2] && it.cy <= trc[4])
+                it.gmi := 1
+            if (onlyThumb) {
+                it.tb := 1
+                it.thumb := 1
+            }
+        }
+        ; 开始菜单弹出时自动隐藏的任务栏也会滑出来：任务栏里的可点项（各应用按钮、托盘图标…）也标上
+        if (!onlyThumb && !popOnly) {
+            vx := SysGet(76), vw := SysGet(78)
+            for th in ScTaskbarHwnds() {
+                ; ★ 不能用 try WinGetPos(&wx,...)：失败时 AHK v2 会把 ByRef 变量置为未赋值，
+                ;   下一行读 ww 抛 "This local variable has not been assigned a value"，
+                ;   被 ScStart 的 catch 吞掉并 ScClose() → 长按后自动高亮闪一下/不出。
+                tr := Buffer(16, 0)
+                if !DllCall("GetWindowRect", "ptr", th, "ptr", tr, "int")
+                    continue
+                wx := NumGet(tr, 0, "int"), wy := NumGet(tr, 4, "int")
+                ww := NumGet(tr, 8, "int") - wx, wh := NumGet(tr, 12, "int") - wy
+                if (ww <= 0 || wx + ww - 20 > vx + vw)   ; 任务栏缩在屏幕外（没滑出来）→ 不标
+                    continue
+                g_scTrayHwnd := th
+                trc := WmTrayIconRect()
+                for it in ScCollect(th) {
+                    it.tb := 1
+                    if (trc && it.cx >= trc[1] && it.cx <= trc[3] && it.cy >= trc[2] && it.cy <= trc[4])
+                        it.gmi := 1
+                    items.Push(it)
+                }
+            }
+        }
+        ; 点任务栏按钮弹出的窗口缩略图浮窗（TaskListThumbnailWnd，band 6）：里面的每个缩略图（ListItem）也标上
+        ; onlyThumb 模式下主目标就是缩略图浮窗，已在上面收集过，别重复标
+        if (!popOnly && !onlyThumb) {
+            th := DllCall("FindWindowW", "wstr", "TaskListThumbnailWnd", "ptr", 0, "ptr")
+            if (th && DllCall("IsWindowVisible", "ptr", th, "int")) {
+                g_scThumbHwnd := th
+                for it in ScCollect(th) {
+                    it.tb := 1
+                    it.thumb := 1
+                    items.Push(it)
+                }
+            }
+        }
+    }
+    if (!g_scActive) {            ; 收集期间被取消：释放刚拿到的 UIA 元素
+        ScReleaseItems(items)
+        return true
+    }
+    if (items.Length = 0) {
+        g_scActive := false
+        ; ★ 自动高亮时收集到 0 个元素（开始菜单刚弹出 UIA 树还没建好等）：必须把占位标志和冷却一起清掉。
+        ;   以前只清 g_scActive，g_scAutoHlActive 永远留 true → ScLongHoldAutoHlWait 每次都直接 return，
+        ;   之后长按左Win 再也自动高亮不出来（直到重启脚本）。
+        g_scAutoHlActive := false
+        g_scLongAutoHlAt := 0
+        if (blocked) {
+            ToolTip("此窗口不启用字母提示点击（" proc "）")
+            SetTimer(() => ToolTip(), -1200)
+        } else {
+            ToolTip("没有找到可点击的元素")
+            SetTimer(() => ToolTip(), -900)
+        }
+        return false
+    }
+    g_scItems := items
+    g_scTarget := hwnd
+    ScAssignLabels()
+    ; 建覆盖层这几毫秒不让热键插进来（ScClose 中途释放 GDI 会和绘制抢句柄）
+    Critical "On"
+    ok := ScShowOverlay()
+    Critical "Off"
+    if (!ok || !g_scActive) {
+        ScClose()
+        return false
+    }
+    g_scBuf := ""
+    g_scCtrlRight := false
+    g_scWatchMiss := 0
+    g_scIH := InputHook("T30 M", "{Esc}{Backspace}")
+    g_scIH.OnChar := ScOnChar
+    g_scIH.OnEnd := ScOnEnd
+    g_scIH.Start()
+    SetTimer(ScWatch, 200)
+    if (!g_scActive)              ; 初始化期间被取消
+        ScClose()
+    return true
+    } catch Error as e {
+        try FileAppend(e.Message " | line " e.Line " | " e.Extra "`n", A_Temp "\sc_err.log", "UTF-8")
+        ScClose()
+        return false
+    }
+}
+
+; closeMenu=true：本次取消连「正被字母高亮标着的右键弹出菜单」一起关掉
+;   （#d 高亮窗口 → 按住左Win 输入字母右键弹出菜单并自动高亮 → 轻点左Win/Esc 退出时，菜单别留在屏幕上）
+;   鼠标点击路径（~*LButton/~*RButton）必须保持默认 false：点菜单项是要选中它，不能把菜单取消掉
+ScClose(closeMenu := false) {
+    global g_scActive, g_scHwnd, g_scItems, g_scBuf, g_scIH, g_scMenuHwnd, g_scMenuOwner, g_scAutoHlActive, g_scLongAutoHlSeq, g_scLongAutoHlAt
+    global g_wmMenuHwnd, g_scTarget
+    g_scAutoHlActive := false
+    g_scLongAutoHlSeq += 1   ; 取消尚未触发的长按自动高亮等待
+    g_scLongAutoHlAt := 0    ; 上一次覆盖层已收起：允许立刻再次长按触发自动高亮
+    SetTimer(ScWatch, 0)
+    g_scActive := false
+    menuToClose := g_scMenuHwnd
+    wmMenu := g_wmMenuHwnd
+    if (closeMenu && !menuToClose && g_scTarget && (!wmMenu || g_scTarget != wmMenu)) {
+        ; ScStart 在「再按一次取消」分支前已把 g_scMenuHwnd 清零 → 退回用 g_scTarget
+        ; （菜单模式里它就是菜单窗口；Qt 弹窗等非 WS_POPUP 菜单走普通窗口模式时 g_scTarget 也是那个弹窗）
+        if ScIsMenuPopupWindow(g_scTarget)
+            menuToClose := g_scTarget
+    }
+    g_scMenuHwnd := 0
+    g_scMenuOwner := 0
+    g_scBuf := ""
+    ; 自绘托盘菜单开着（正被本覆盖层标着字母）时，收覆盖层也把菜单收起（Esc / 取消）
+    if (wmMenu)
+        WmMenuClose()
+    ; 系统/应用右键菜单正被本覆盖层标着字母（#32768 等）→ 定向投递取消消息把它也关掉
+    if (closeMenu && menuToClose && !(wmMenu && menuToClose = wmMenu))
+        ScCloseMenuWindow(menuToClose)
+    if (g_scIH) {
+        ih := g_scIH
+        g_scIH := 0
+        try ih.Stop()
+    }
+    if (g_scHwnd) {
+        DllCall("DestroyWindow", "ptr", g_scHwnd)
+        g_scHwnd := 0
+    }
+    ScRestoreStart()
+    for it in g_scItems {
+        if (it.elem) {
+            DllCall(SkVtbl(it.elem, 2), "ptr", it.elem, "int")
+            it.elem := 0
+        }
+    }
+    g_scItems := []
+    ScFreeGdi()
+}
+
+; 关闭正被字母高亮标着的右键弹出菜单（系统 #32768 / 应用自绘弹出菜单）。
+; 只向菜单窗口本身定向 PostMessage 取消消息，不向任意前台窗口盲发 Esc（避免误伤应用，如取消对话）。
+; 自绘托盘菜单（g_wmMenuHwnd）不走这里，由 ScClose 里的 WmMenuClose 负责。
+ScCloseMenuWindow(menuHwnd) {
+    global g_wmMenuHwnd
+    if (!menuHwnd || (g_wmMenuHwnd && menuHwnd = g_wmMenuHwnd))
+        return
+    if !DllCall("IsWindow", "ptr", menuHwnd, "int")
+        return
+    if !DllCall("IsWindowVisible", "ptr", menuHwnd, "int")
+        return
+    ; 只关「菜单类」弹出窗口（#32768 / 带 WS_EX_TOOLWINDOW 或类名含 Popup 的小弹窗，如微信 Qt 菜单）；
+    ; #32770 对话框等其它窗口不关（用户只是取消字母高亮，不该顺手把对话框关掉）
+    if !ScIsMenuPopupWindow(menuHwnd)
+        return
+    ; 定向投递 Esc 按键消息给菜单窗口自身：系统菜单循环从所属线程消息队列取键盘消息，
+    ; 收到 VK_ESCAPE 即取消菜单（实测记事本/资源管理器 #32768、微信 Qt 弹窗、Chrome 托盘菜单均生效）；
+    ; 消息只发给该菜单窗口，前台应用收不到
+    DllCall("PostMessageW", "ptr", menuHwnd, "uint", 0x0100, "uptr", 0x1B, "ptr", 0x00010001)   ; WM_KEYDOWN VK_ESCAPE
+    DllCall("PostMessageW", "ptr", menuHwnd, "uint", 0x0101, "uptr", 0x1B, "ptr", 0xC0010001)   ; WM_KEYUP   VK_ESCAPE
+}
+
+; 是否是「右键弹出菜单」类窗口（取消字母高亮时允许连带关闭的窗口）。
+;   · 系统菜单 #32768 → 是；
+;   · 应用自绘菜单弹窗：微信托盘右键菜单是 Qt51514QWindowPopupSaveBits（style 0x16000000 没有 WS_POPUP，
+;     只有 WS_EX_TOOLWINDOW + 类名含 Popup，尺寸 210x92）→ 必须放行，否则 #d/右键高亮它后轻点左Win 关不掉；
+;   · #32770 对话框、自绘托盘菜单、任务栏/桌面/溢出浮窗、普通小工具窗（带 WS_EX_APPWINDOW）等一律不算。
+ScIsMenuPopupWindow(h) {
+    global g_wmMenuHwnd
+    if (!h || !DllCall("IsWindow", "ptr", h, "int"))
+        return false
+    if (g_wmMenuHwnd && h = g_wmMenuHwnd)
+        return false
+    cls := Buffer(128, 0)
+    if (!DllCall("GetClassNameW", "ptr", h, "ptr", cls, "int", 64))
+        return false
+    cn := StrGet(cls, "UTF-16")
+    if (cn = "#32768")
+        return true
+    if (cn = "#32770" || cn = "AutoHotkeyGUI" || cn = "NotifyIconOverflowWindow" || cn = "Shell_TrayWnd"
+        || cn = "Progman" || cn = "tooltips_class32" || cn = "Windows.UI.Core.CoreWindow"
+        || cn = "ApplicationFrameWindow" || cn = "CabinetWClass" || cn = "TaskListThumbnailWnd"
+        || ScIsImeWindow(h))
+        return false
+    ex := DllCall("GetWindowLongPtrW", "ptr", h, "int", -20, "ptr")
+    ; WS_EX_APPWINDOW(0x40000) 的是任务栏窗口（不是菜单）；必须有 WS_EX_TOOLWINDOW(0x80)、类名含 Popup，
+    ; 或本身就是 ScIsPopupWindow 认的小 WS_POPUP 弹窗（Chrome/Electron 自绘右键菜单等）
+    if (ex & 0x40000) && !InStr(cn, "Popup")
+        return false
+    if !(ex & 0x80) && !InStr(cn, "Popup") && !ScIsPopupWindow(h)
+        return false
+    mr := Buffer(16, 0)
+    if (!DllCall("GetWindowRect", "ptr", h, "ptr", mr, "int"))
+        return false
+    ww := NumGet(mr, 8, "int") - NumGet(mr, 0, "int")
+    wh := NumGet(mr, 12, "int") - NumGet(mr, 4, "int")
+    return (ww >= 30 && wh >= 30 && ww <= 800 && wh <= 1000)
+}
+
+; 开始菜单模式：把被藏起来的开始菜单窗口还原显示。
+; （Win11 开始菜单在 ZBID_SYSTEM_TOOLS 这个更高的窗口 band 上，普通置顶窗口盖不住它，
+;   所以显示提示层前先把它 ShowWindow(SW_HIDE) 藏起来、显示带字母的菜单快照；
+;   关提示层时再 SW_SHOW 还原：菜单逻辑上还开着就恢复原样，逻辑上已关就只是把状态复位。）
+
+; ScPick 兜底看门狗：ScInvokeElem 若卡在跨进程 UIA 调用里，由独立定时线程还原被藏的窗口
+ScRestoreWatchdog() {
+    global g_scActive
+    if (!g_scActive) {
+        ScRestoreStart()
+    }
+}
+
+; 点任务栏项后开始菜单 CoreWindow 被留在 SW_HIDE（避免盖住缩略图浮窗）。
+; Windows 的 Ctrl+Esc 只解除 DWM cloak，不会清掉 SW_HIDE，所以下次长按左Win / #d 之前要处理：
+;   · 未 cloak（菜单逻辑仍开着）→ 直接 ShowWindow(SW_SHOW) 还原，返回 true 让调用方跳过 Ctrl+Esc；
+;   · 已 cloak（Windows 已把菜单逻辑关闭，但 CoreWindow 还带着我们的 SW_HIDE）→ 照常发 Ctrl+Esc，
+;     由 OnLWinLongHoldRestore 调 ScUnhideStartAfterCtrlEsc 清掉 SW_HIDE（cloak 没解开时 ShowWindow 无效）。
+ScUnhidePendingStart() {
+    global g_scNeedsStartUnhide
+    if (!g_scNeedsStartUnhide)
+        return false
+    g_scNeedsStartUnhide := 0
+    for ttl in ["启动", "开始", "Start"] {
+        h := DllCall("FindWindowW", "wstr", "Windows.UI.Core.CoreWindow", "wstr", ttl, "ptr")
+        if (!h)
+            continue
+        if (!ScWinCloaked(h) && !DllCall("IsWindowVisible", "ptr", h, "int")) {
+            DllCall("ShowWindow", "ptr", h, "int", 5)
+            return true
+        }
+    }
+    return false
+}
+
+ScUnhideStartAfterCtrlEsc() {
+    global g_scUnhideRetry
+    stillCloaked := false
+    for ttl in ["启动", "开始", "Start"] {
+        h := DllCall("FindWindowW", "wstr", "Windows.UI.Core.CoreWindow", "wstr", ttl, "ptr")
+        if (!h)
+            continue
+        if (ScWinCloaked(h)) {
+            stillCloaked := true
+            continue
+        }
+        if (!DllCall("IsWindowVisible", "ptr", h, "int"))
+            DllCall("ShowWindow", "ptr", h, "int", 5)
+    }
+    ; Ctrl+Esc 解除 cloak 是异步的：5ms 时可能还没解开，最多再补两次
+    if (stillCloaked && g_scUnhideRetry < 2) {
+        g_scUnhideRetry += 1
+        SetTimer(ScUnhideStartAfterCtrlEsc, -120)
+    } else
+        g_scUnhideRetry := 0
+}
+
+ScRestoreStart() {
+    global g_scHiddenStart, g_scHiddenPops, g_scHiddenTray
+    shown := 0
+    if (g_scHiddenStart) {
+        h := g_scHiddenStart
+        g_scHiddenStart := 0
+        if DllCall("IsWindow", "ptr", h, "int") {
+            ok := true
+            ; 缩略图浮窗被当成目标时（没开开始菜单、前台就是缩略图）：触发后系统已把它收掉，
+            ; 前台已经不是它/开始菜单了就别翻出来
+            cls := Buffer(128, 0)
+            if (DllCall("GetClassNameW", "ptr", h, "ptr", cls, "int", 64) && StrGet(cls, "UTF-16") = "TaskListThumbnailWnd") {
+                fg := WinExist("A")
+                if !(fg = h || ScFgIsShellish(fg))
+                    ok := false
+            }
+            if ok {
+                DllCall("ShowWindow", "ptr", h, "int", 5)
+                shown := h
+            }
+        }
+    }
+    for h in g_scHiddenPops {
+        if DllCall("IsWindow", "ptr", h, "int")
+            DllCall("ShowWindow", "ptr", h, "int", 5)
+    }
+    g_scHiddenPops := []
+    ScRestoreTray()
+    return shown
+}
+
+; 藏起开始菜单进程（StartMenuExperienceHost）的可见 XAML 弹出菜单窗口（右键菜单 Xaml_WindowedPopupClass 小窗）。
+; 这些弹窗不随开始菜单 CoreWindow 的 ShowWindow(SW_HIDE) 一起隐藏，会继续盖在覆盖层上把标签挡住 →
+; 显示开始菜单快照时一起藏起来（快照里已经截到菜单画面），关提示层时由 ScRestoreStart 还原。
+; （EnumWindows 枚举不到这类 UWP 弹窗，只能用 FindWindowExW 按类名找）
+ScStartPopupWindows() {
+    global g_scTarget
+    out := []
+    tpid := 0
+    if (g_scTarget)
+        DllCall("GetWindowThreadProcessId", "ptr", g_scTarget, "uint*", &tpid)
+    h := 0
+    loop {
+        h := DllCall("FindWindowExW", "ptr", 0, "ptr", h, "wstr", "Xaml_WindowedPopupClass", "ptr", 0, "ptr")
+        if (!h)
+            break
+        if !DllCall("IsWindowVisible", "ptr", h, "int")
+            continue
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "ptr", h, "uint*", &pid)
+        if (tpid && pid != tpid)
+            continue
+        ww := 0, wh := 0
+        try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " h)
+        catch
+            continue
+        if (ww < 60 || wh < 24 || ww > 1000 || wh > 1000)
+            continue
+        out.Push(h)
+    }
+    return out
+}
+
+ScHideStartPopups() {
+    out := ScStartPopupWindows()
+    for h in out
+        DllCall("ShowWindow", "ptr", h, "int", 0)
+    return out
+}
+
+; 开始菜单快照模式下把「本该藏着」的窗口重新藏回去（真菜单 / 任务栏 / 缩略图浮窗 / XAML 弹出菜单）。
+; 系统偶发会在我们 SW_HIDE 之后又把开始菜单窗口显示出来：它在更高 band（ZBID_SYSTEM_TOOLS），
+; 一显示就压在覆盖层上面，菜单快照和菜单项标签全被挡住，只剩任务栏那列标签可见
+; （用户报的「长按左Win 有时候只有任务栏图标有字母高亮、系统菜单里的元素没有」）。
+; 由 ScShowOverlay 建好后确认、$*LWin Up 松手时、ScWatch 每 200ms 兜底调用。
+ScRehideStartMenu() {
+    global g_scHiddenStart, g_scHiddenTray, g_scHiddenThumb, g_scHiddenPops
+    for h in [g_scHiddenStart, g_scHiddenTray, g_scHiddenThumb] {
+        if (h && DllCall("IsWindow", "ptr", h, "int") && DllCall("IsWindowVisible", "ptr", h, "int"))
+            DllCall("ShowWindow", "ptr", h, "int", 0)
+    }
+    for h in g_scHiddenPops {
+        if (h && DllCall("IsWindow", "ptr", h, "int") && DllCall("IsWindowVisible", "ptr", h, "int"))
+            DllCall("ShowWindow", "ptr", h, "int", 0)
+    }
+}
+
+; 还原被藏起来的任务栏（开始菜单模式里任务栏和菜单一样升到了 band 6，只能先藏再镜像）
+ScRestoreTray() {
+    global g_scHiddenTray
+    if (g_scHiddenTray) {
+        h := g_scHiddenTray
+        g_scHiddenTray := 0
+        if DllCall("IsWindow", "ptr", h, "int") {
+            DllCall("ShowWindow", "ptr", h, "int", 5)
+        }
+    }
+    ScRestoreThumb()
+}
+
+; 还原被藏起来的缩略图浮窗（TaskListThumbnailWnd 也是 band 6，先藏再镜像）。
+; 触发缩略图项切换了窗口后，系统已经把浮窗收掉了 —— 别把它翻出来；
+; 只有前台仍是浮窗本身、或开始菜单还开着时才还原（Esc / #d / 轻点左Win 取消都走这条）。
+ScRestoreThumb() {
+    global g_scHiddenThumb
+    if (g_scHiddenThumb) {
+        h := g_scHiddenThumb
+        g_scHiddenThumb := 0
+        if !DllCall("IsWindow", "ptr", h, "int")
+            return
+        fg := WinExist("A")
+        if (fg = h || ScFgIsShellish(fg))
+            DllCall("ShowWindow", "ptr", h, "int", 5)
+    }
+}
+
+; 前台窗口是不是「外壳」类（开始菜单/任务栏/桌面/缩略图浮窗）：
+; 是的话缩略图浮窗该还原显示；若是切过去的普通应用窗口，说明缩略图已被系统收掉，别再翻出来
+ScFgIsShellish(fg) {
+    if (!fg || IsStartLikeWindow(fg))
+        return true
+    c := Buffer(128, 0)
+    DllCall("GetClassNameW", "ptr", fg, "ptr", c, "int", 64)
+    cls := StrGet(c, "UTF-16")
+    return (cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd" || cls = "Progman" || cls = "WorkerW" || cls = "TaskListThumbnailWnd")
+}
+
+; 释放一批元素项里的 UIA 元素引用
+ScReleaseItems(items) {
+    for it in items {
+        if (it.elem) {
+            DllCall(SkVtbl(it.elem, 2), "ptr", it.elem, "int")
+            it.elem := 0
+        }
+    }
+}
+
+; 前台窗口变了就收起（连续两次对不上才关：前台偶发抖动一下不误关）
+ScWatch() {
+    global g_scActive, g_scTarget, g_scWatchMiss, g_scStartMenu, g_scThumbHwnd, g_scTrayHwnd
+    global g_scMenuHwnd, g_scMenuOwner, g_scAutoHlActive
+    if !g_scActive
+        return
+    ; 开始菜单模式：真菜单/任务栏/缩略图都被我们自己藏着，前台会掉到下面任意窗口（比如之前的 Chrome），
+    ; 不能按前台变化判退出 —— 只靠 Esc / 再按 #d / 轻点左Win / 超时 收起
+    ; 但系统/外壳偶发会把这些窗口又显示出来（压在覆盖层上面挡标签）→ 每 200ms 重新藏回去
+    if g_scStartMenu {
+        ScRehideStartMenu()
+        return
+    }
+    ; ★ 不能用 WinExist("A")：右键菜单（如微信的 tray_icon_app 菜单）打开时它返回 0，
+    ;   下面 fg = g_scMenuOwner 不成立 → 连续 2 次 miss 就把刚画出的菜单覆盖层关掉
+    ;   （用户看到「右键菜单没有自动字母高亮」）。统一改用 GetForegroundWindow。
+    fg := DllCall("GetForegroundWindow", "ptr")
+    if (g_scMenuHwnd && (fg = g_scMenuOwner || fg = g_scMenuHwnd || !fg
+        || DllCall("IsWindowVisible", "ptr", g_scMenuHwnd, "int"))) {
+        ; 菜单窗口还开着（或前台是它的所属窗口/暂时为 0）→ 不判退出
+        g_scWatchMiss := 0
+        return
+    }
+    if (fg = g_scTarget || (g_scThumbHwnd && fg = g_scThumbHwnd) || (g_scTrayHwnd && fg = g_scTrayHwnd)) {
+        g_scWatchMiss := 0
+        return
+    }
+    g_scWatchMiss += 1
+    if (g_scWatchMiss >= 2) {
+        ; 自动高亮期间前台换到了另一个 explorer 窗口（如先弹出「网络」文件夹、紧接着弹出
+        ; 网络发现 #32770 对话框）→ 别只是收起，直接把前台新窗口接上自动高亮
+        wasAuto := g_scAutoHlActive
+        ScClose()
+        if (wasAuto)
+            ScExplorerAutoHl(fg)
+    }
+}
+
+ScOnChar(ih, ch) {
+    global g_scActive, g_scBuf, g_scWinDown, g_scWinUsed, g_scCtrlRight
+    if !g_scActive
+        return
+    if (StrLen(ch) != 1)
+        return
+    ; 按住 Ctrl 再输入字母 = 右键点击对应元素（取代原「按住左Win+字母」）。
+    ; InputHook 开了 "M"（允许修饰键组合产生文本）：Ctrl+字母 会以控制字符 Chr(1..26) 传进来 → 映射回 a-z 并标记右键
+    code := Ord(ch)
+    if (code >= 1 && code <= 26) {
+        ch := Chr(code + 96)
+        g_scCtrlRight := true
+    } else if (GetKeyState("Ctrl", "P")) {
+        g_scCtrlRight := true
+    } else {
+        g_scCtrlRight := false
+    }
+    if (!RegExMatch(ch, "[a-z]"))
+        return
+    if (g_scWinDown)
+        g_scWinUsed := true
+    g_scBuf .= ch
+    ScMatchBuf()
+}
+
+; 按当前缓冲匹配标签（标签要么全是单字母，要么全是双字母，不会混）：
+;   · 输入到完整标签 → 立刻触发
+;   · 只是双字母的第一位（是某些标签的前缀）→ 继续等第二个字母
+;   · 对不上任何标签 → 清空缓冲重新输入
+ScMatchBuf() {
+    global g_scActive, g_scBuf, g_scItems
+    if !g_scActive
+        return
+    len := StrLen(g_scBuf)
+    prefix := false
+    for it in g_scItems {
+        lb := it.label
+        if (lb = g_scBuf) {
+            ScPick(it)
+            return
+        }
+        if (StrLen(lb) > len && SubStr(lb, 1, len) = g_scBuf)
+            prefix := true
+    }
+    if (!prefix)
+        g_scBuf := ""
+}
+
+ScOnEnd(ih) {
+    global g_scActive, g_scIH, g_scBuf
+    if !g_scActive
+        return
+    if (ih != g_scIH)
+        return
+    if (ih.EndReason = "EndKey" && ih.EndKey = "Backspace") {
+        if (StrLen(g_scBuf) > 0)
+            g_scBuf := SubStr(g_scBuf, 1, StrLen(g_scBuf) - 1)
+        try ih.Start()
+        return
+    }
+    ; Esc / 超时 / 其他 → 收起（连高亮中的右键菜单一起关掉）
+    ScClose(true)
+}
+
+; 收起标签 → 触发元素 → 释放全部 UIA 元素
+ScPick(it) {
+    global g_scItems, g_scHwnd, g_scActive, g_scBuf, g_scIH, g_scWinDown, g_scCtrlRight, g_scStartMenu
+    global g_scMenuHwnd, g_scMenuOwner, g_scHiddenStart, g_scNeedsStartUnhide
+    global g_scReFg, g_scReSnap, g_scReStartMenu, g_scReWasPopup, g_scReT0, g_scReCand, g_scReCandTick
+    global g_scReCx, g_scReCy, g_scRePtHwnd, g_scReRightClick, g_scAutoHlActive, g_scTarget
+    g_scAutoHlActive := false
+    ; 按住 Ctrl 再输入字母 = 右键点击（不再看左Win：左Win 按住时字母是普通左键点击）
+    rightClick := (g_scCtrlRight || GetKeyState("Ctrl", "P"))
+    g_scCtrlRight := false
+    SetTimer(ScWatch, 0)
+    g_scActive := false
+    g_scMenuHwnd := 0
+    g_scMenuOwner := 0
+    g_scBuf := ""
+    if (g_scIH) {
+        ih := g_scIH
+        g_scIH := 0
+        try ih.Stop()
+    }
+    if (g_scHwnd) {
+        DllCall("DestroyWindow", "ptr", g_scHwnd)
+        g_scHwnd := 0
+    }
+    ScFreeGdi()
+    ; ★ 立刻清空全局 g_scItems、把旧元素表存成本地 oldItems：
+    ;   缩略图点击路径要 Sleep ~1s（ScInvokeElem 里 500ms + 下面 450ms），
+    ;   期间 ScExplorerAutoHl 已经可能为切过去的新窗口启动新一轮 ScStart（写入新的 g_scItems）。
+    ;   若等到本函数末尾才清空全局 g_scItems，会把新提示层的元素表抹成空数组
+    ;   （覆盖层还在、InputHook 还在，但输入任何字母 ScMatchBuf 都匹配不到 → 看似「没反应」）。
+    oldItems := g_scItems
+    g_scItems := []
+    ; 触发前记录：前台窗口 + 当前所有顶层窗口快照 + 点击点处的顶层窗口
+    ; （用于发现点击后新弹出的窗口：右键菜单、对话框、新开的资源管理器窗口等）
+    g_scReFg := DllCall("GetForegroundWindow", "ptr")
+    g_scReSnap := ScSnapWindows()
+    g_scReStartMenu := g_scStartMenu
+    g_scReWasPopup := ScIsPopupWindow(g_scReFg)
+    g_scReCx := it.HasProp("ix") ? it.ix : it.cx, g_scReCy := it.HasProp("iy") ? it.iy : it.cy
+    g_scRePtHwnd := ScRootWindowAt(it.cx, it.cy)
+    g_scReRightClick := rightClick
+    ; 任务栏项（开始菜单快照模式）：点任务栏图标 = 开始菜单逻辑上关闭。
+    ; 别把藏起来的开始菜单 CoreWindow 翻回来（它在更高 band，会盖住缩略图浮窗），
+    ; 但也别让它永远停在 SW_HIDE —— 记下待还原标记，下次长按左Win / #d 前由 ScUnhidePendingStart 还原。
+    if (it.HasProp("tb") && it.tb && !(it.HasProp("thumb") && it.thumb) && g_scHiddenStart) {
+        cls := Buffer(128, 0)
+        if (DllCall("GetClassNameW", "ptr", g_scHiddenStart, "ptr", cls, "int", 64)
+            && StrGet(cls, "UTF-16") = "Windows.UI.Core.CoreWindow")
+            g_scNeedsStartUnhide := 1
+        g_scHiddenStart := 0
+    }
+    ; 兜底：万一 ScInvokeElem 卡在跨进程 UIA/Shell COM 调用里，由独立定时线程强制还原被藏的窗口
+    SetTimer(ScRestoreWatchdog, -1800)
+    ; ★ 点击前记录资源管理器窗口标题：左侧树节点单击的 UIA Invoke 返回时导航可能已经完成、
+    ;   标题已变成新文件夹；若等 ScInvokeElem 之后再取基线，就会把新标题当基线 →
+    ;   阶段 1 永远等不到标题变化 → 不自动高亮（用户反馈：点快速访问里的文件夹偶尔不高亮）
+    exBaseTitle := ""
+    if (!rightClick && g_scTarget && ScIsExplorerWindow(g_scTarget)) {
+        tb0 := Buffer(512, 0)
+        DllCall("GetWindowTextW", "ptr", g_scTarget, "ptr", tb0, "int", 255)
+        exBaseTitle := StrGet(tb0)
+    }
+    ScInvokeElem(it, rightClick)
+    SetTimer(ScRestoreWatchdog, 0)
+    ; 资源管理器窗口里点了文件列表项（文件夹双击进入）或左侧树节点（单击导航）：
+    ; 同一个窗口会加载新文件夹内容 → 盯住它，等文件列表加载稳定后自动字母高亮一次
+    if (!rightClick && g_scTarget && ScIsExplorerWindow(g_scTarget)
+        && !(it.HasProp("win") && it.win) && !(it.HasProp("tb") && it.tb) && !(it.HasProp("thumb") && it.thumb)
+        && (it.ct = 50007 || it.ct = 50029 || it.ct = 50024))
+        ; 只有从文件列表里进文件夹（双击文件夹）才允许走混合快路径：此时外壳部分（功能区/地址栏/导航树）不变；
+        ; 点左侧树节点导航时树可能展开/滚动，缓存的树项位置会失效 → 仍走完整收集
+        ScExNavStart(g_scTarget, it.ct = 50007 || it.ct = 50029, exBaseTitle)
+    ; 缩略图项：Invoke 是异步切窗口（约 0.3-0.5s 后前台才变），等一下再还原窗口，
+    ; 否则还原缩略图浮窗时前台还是它，会把它又翻出来
+    if (it.thumb)
+        Sleep 450
+    ; 开始菜单模式：菜单窗口还藏着 —— 触发完把窗口显示回来（逻辑上菜单已关的话不会画出来，只把状态复位）
+    ScRestoreStart()
+    for x in oldItems {
+        if (x.elem) {
+            DllCall(SkVtbl(x.elem, 2), "ptr", x.elem, "int")
+            x.elem := 0
+        }
+    }
+    ; 单击/右键触发后：若弹出新窗口，自动对新窗口做一次字母高亮（见 ScRehighlightTick）
+    g_scReT0 := A_TickCount
+    g_scReCand := 0
+    g_scReCandTick := 0
+    SetTimer(ScRehighlightTick, 50)
+}
+
+; 当前所有顶层窗口句柄快照（Map: hwnd → 1），用于右键后找新出现的菜单窗口
+ScSnapWindows() {
+    global g_scEnumAll
+    g_scEnumAll := []
+    cb := CallbackCreate(ScEnumProc, "F", 2)
+    DllCall("EnumWindows", "ptr", cb, "ptr", 0)
+    CallbackFree(cb)
+    m := Map()
+    for w in g_scEnumAll
+        m[w[1]] := 1
+    return m
+}
+
+; h 是不是小弹出菜单窗口（经典菜单 #32768 / 应用自绘弹出菜单如 xiadan 的 DuiMenuWnd）
+ScIsPopupWindow(h) {
+    if (!h)
+        return false
+    cls := Buffer(128, 0)
+    DllCall("GetClassNameW", "ptr", h, "ptr", cls, "int", 64)
+    cn := StrGet(cls, "UTF-16")
+    if (cn = "#32768")
+        return true
+    ; 托盘「显示隐藏图标」溢出浮窗也在更高的 band（ZBID_SYSTEM_TOOLS），普通置顶覆盖层压不过它，
+    ; 必须走开始菜单那套「藏窗口 + 截底图 + 画标签」快照模式，不能走单窗口模式
+    if (cn = "NotifyIconOverflowWindow")
+        return false
+    ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " h)
+    catch
+        return false
+    if (ww >= 40 && wh >= 40 && ww <= 600 && wh <= 800) {
+        st := DllCall("GetWindowLongW", "ptr", h, "int", -16, "uint")
+        if (st & 0x80000000)       ; WS_POPUP
+            return true
+    }
+    return false
+}
+
+; 右键后在快照之外新出现的可见小顶层窗口（菜单/下拉框）；没有返回 0
+; 输入法/TSF 候选窗及其承载的系统框架窗：不是应用弹出的菜单，不该触发自动字母高亮
+ScIsImeWindow(h) {
+    if (!h)
+        return false
+    cls := Buffer(128, 0)
+    DllCall("GetClassNameW", "ptr", h, "ptr", cls, "int", 64)
+    cn := StrGet(cls, "UTF-16")
+    return (cn = "CiceroUIWndFrame" || cn = "IME" || cn = "MSCTFIME UI"
+        || cn = "EdgeUiInputTopWndClass" || cn = "InputIndicator" || cn = "ApplicationFrameWindow")
+}
+
+ScFindNewPopup(snap) {
+    global g_scEnumAll, g_scReFg
+    g_scEnumAll := []
+    cb := CallbackCreate(ScEnumProc, "F", 2)
+    DllCall("EnumWindows", "ptr", cb, "ptr", 0)
+    CallbackFree(cb)
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    myPid := DllCall("GetCurrentProcessId", "uint")
+    best := 0, bestA := 0
+    for w in g_scEnumAll {
+        h := w[1], l := w[2], t := w[3], r := w[4], b := w[5]
+        if (snap.Has(h) || r <= l || b <= t)
+            continue
+        if !DllCall("IsWindowVisible", "ptr", h, "int")
+            continue
+        if DllCall("IsIconic", "ptr", h, "int")
+            continue
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "ptr", h, "uint*", &pid)
+        cls := Buffer(128, 0)
+        DllCall("GetClassNameW", "ptr", h, "ptr", cls, "int", 64)
+        cn := StrGet(cls, "UTF-16")
+        ; ★ 托盘图标的右键菜单 #32768 属于本 AHK 进程，不能因为 pid = myPid 跳过；
+        ;   本脚本自绘的托盘菜单（g_wmMenuHwnd）不走这里 —— 它的高亮统一由 WmMenuAutoHl 触发
+        ;   （若这里也把它当新弹窗，会和 WmMenuAutoHl 同时各调一次 ScStart，后者命中
+        ;    「if g_scActive → ScClose」把刚画出的覆盖层关掉 = 菜单标签闪一下没了）
+        if (pid = myPid && cn != "#32768")
+            continue
+        if (r <= vx || l >= vx + vw || b <= vy || t >= vy + vh)
+            continue
+        if ScWinCloaked(h)
+            continue
+        ww := r - l, hh := b - t
+        if (ww > 1000 || hh > 1000 || ww < 30 || hh < 16)   ; 只要菜单/下拉这种小窗
+            continue
+        ; 托盘溢出浮窗若是「刚从它的快照里点过、被 ScRestoreStart() 还原」的同一个窗口，
+        ; 就不是新弹出的菜单（否则会在真正的 #32768 右键菜单出现前 120ms 停表误标它）；
+        ; 但点托盘箭头新开溢出浮窗时 g_scReFg != ovf，必须照常识别为弹窗并自动高亮
+        if (cn = "NotifyIconOverflowWindow" && g_scReFg = h)
+            continue
+        if (ScIsImeWindow(h) || cn = "SysShadow" || cn = "Static" || cn = "tooltips_class32"
+            || cn = "Windows.UI.Core.CoreWindow")
+            continue
+        a := ww * hh
+        if (a > bestA)
+            bestA := a, best := h
+    }
+    return best
+}
+
+; 屏幕 (x,y) 处最上层的顶层窗口（WindowFromPoint 的 POINT 按值传：x64 打包成 int64，低 32 位=x、高 32 位=y）
+ScRootWindowAt(x, y) {
+    w := DllCall("WindowFromPoint", "int64", (y << 32) | (x & 0xFFFFFFFF), "ptr")
+    if (!w)
+        return 0
+    return DllCall("GetAncestor", "ptr", w, "uint", 2, "ptr")     ; GA_ROOT = 2
+}
+
+; 右键后轮询：发现新出现的右键菜单 → 自动再做一次字母高亮（ScStart）
+ScRehighlightTick() {
+    global g_scActive, g_scReFg, g_scReSnap, g_scReStartMenu, g_scReWasPopup, g_scReT0, g_scReCand, g_scReCandTick
+    global g_scReCx, g_scReCy, g_scRePtHwnd, g_scReRightClick, g_scNeedsStartUnhide, g_wmMenuHwnd
+    ; 超时检查放在最前面：下面「开始菜单/搜索」分支会提前 return，
+    ; 若只在末尾判超时，残留定时器会一直跑，等下次长按左Win 弹菜单时误触发 ScStart() 自动字母高亮
+    if (A_TickCount - g_scReT0 >= 2500) {
+        SetTimer(ScRehighlightTick, 0)
+        return
+    }
+    ; 点击原本不在开始菜单里，随后用户自己长按左Win 弹出系统菜单：
+    ; 「搜索」CoreWindow 是新前台，但这是用户主动开菜单，不是点击弹出的窗口 → 停表，别自动高亮
+    if (!g_scReStartMenu && IsStartLikeWindow(DllCall("GetForegroundWindow", "ptr"))) {
+        SetTimer(ScRehighlightTick, 0)
+        return
+    }
+    ; ★ 兜底：右键点击后新出现的 #32768 系统菜单（托盘图标右键菜单等）就是当前窗口。
+    ;   这类菜单的前台可能是 AHK 自身脚本窗口或已还原的托盘溢出浮窗，
+    ;   走 fgNew / ptMenu / ScFindNewPopup 的多层判断容易被抢目标或提前停表；
+    ;   直接按类名锁定新菜单句柄并显式高亮，绕开前台归属与进程判断。
+    if (g_scReRightClick) {
+        mh := DllCall("FindWindowW", "wstr", "#32768", "ptr", 0, "ptr")
+        if (mh && DllCall("IsWindowVisible", "ptr", mh, "int") && !g_scReSnap.Has(mh)) {
+            if (g_scReCand != mh) {
+                g_scReCand := mh
+                g_scReCandTick := A_TickCount
+            } else if (A_TickCount - g_scReCandTick >= 120) {
+                SetTimer(ScRehighlightTick, 0)
+                if (g_scActive)
+                    ScClose()
+                RunAsync(() => ScStart(mh, true))
+            }
+            return
+        }
+    }
+    if (g_scActive) {               ; 期间已有别的提示层开着 → 放弃
+        SetTimer(ScRehighlightTick, 0)
+        return
+    }
+    ; 点任务栏项后开始菜单 CoreWindow 仍留在 SW_HIDE，等下次长按左Win/#d 还原；
+    ; 但任务栏按钮弹出的缩略图浮窗是新窗口，要逐项字母高亮（显式传 th，别让 ScStart 拉回开始菜单模式）
+    if (g_scNeedsStartUnhide) {
+        th := DllCall("FindWindowW", "wstr", "TaskListThumbnailWnd", "ptr", 0, "ptr")
+        if (th && DllCall("IsWindowVisible", "ptr", th, "int")) {
+            if (g_scReCand != th) {
+                g_scReCand := th
+                g_scReCandTick := A_TickCount
+            } else if (A_TickCount - g_scReCandTick >= 150) {
+                SetTimer(ScRehighlightTick, 0)
+                RunAsync(() => ScStart(DllCall("FindWindowW", "wstr", "TaskListThumbnailWnd", "ptr", 0, "ptr")))
+            }
+        } else if (A_TickCount - g_scReT0 >= 400) {
+            ; 没弹出缩略图浮窗（如点了托盘箭头弹出溢出浮窗）→ 别一直卡在这个分支，
+            ; 清掉待还原标记，继续走下面的「新窗口/新菜单自动高亮」检测
+            g_scNeedsStartUnhide := 0
+        } else
+            return
+    }
+    el := A_TickCount - g_scReT0
+    fg := DllCall("GetForegroundWindow", "ptr")
+    ; 前台变成了点击前不存在的新窗口（对话框、新开的资源管理器/程序窗口等）
+    ; ★ 排除本 AHK 进程自己的窗口：托盘图标右键菜单弹出时前台会是本脚本主窗，
+    ;   它会被误当成 fgNew 抢走目标（真正的目标是 #32768 菜单本身）
+    ; ★ 从溢出浮窗快照点出来的场景里，还原的溢出浮窗也不是新窗口
+    myPid := DllCall("GetCurrentProcessId", "uint")
+    fgPid := 0
+    DllCall("GetWindowThreadProcessId", "ptr", fg, "uint*", &fgPid)
+    ovf := DllCall("FindWindowW", "wstr", "NotifyIconOverflowWindow", "ptr", 0, "ptr")
+    ovfFromClick := (ovf && g_scReFg = ovf)
+    fgNew := (fg && fg != g_scReFg && !g_scReSnap.Has(fg) && fgPid != myPid
+        && (!ovfFromClick || fg != ovf)
+        && DllCall("IsWindowVisible", "ptr", fg, "int") && !ScWinCloaked(fg) && !ScIsImeWindow(fg))
+    ; 点击点被新弹出的窗口盖住了？（开始菜单的 Xaml_WindowedPopupClass、经典 #32768、应用自绘弹窗都算）
+    ; 必须排除点击前快照里已有的窗口：菜单关掉后露出的是原来的主窗，不是新弹窗
+    cur := ScRootWindowAt(g_scReCx, g_scReCy)
+    ; ★ 本脚本自绘的托盘菜单（g_wmMenuHwnd）不算「点击点被新弹窗盖住」：它由 WmMenuAutoHl 单独触发高亮，
+    ;   否则这里 RunAsync(ScStart(c)) 会和 WmMenuAutoHl 的 ScAutoHighlight 撞车（双 ScStart → 闪一下没了）
+    ptMenu := (cur && cur != g_scRePtHwnd && !g_scReSnap.Has(cur)
+        && !(g_wmMenuHwnd && cur = g_wmMenuHwnd)
+        && (!ovfFromClick || cur != ovf)
+        && DllCall("IsWindowVisible", "ptr", cur, "int") && !ScWinCloaked(cur) && !ScIsImeWindow(cur))
+    cand := ScFindNewPopup(g_scReSnap)
+    ; 菜单窗口句柄可能被 Windows 复用（不在「新窗口」快照里）→ 直接查前台之上的 #32768 菜单兜底
+    if (!cand && !g_scReStartMenu) {
+        for pw in ScPopupWindows(fg) {
+            cls := Buffer(128, 0)
+            DllCall("GetClassNameW", "ptr", pw[1], "ptr", cls, "int", 64)
+            if (StrGet(cls, "UTF-16") = "#32768" && !ScIsImeWindow(pw[1]) && pw[4] - pw[2] >= 80 && pw[5] - pw[3] >= 100) {
+                cand := pw[1]
+                break
+            }
+        }
+    }
+    if ((g_scReStartMenu || g_scReWasPopup || IsStartLikeWindow(fg)) && !fgNew) {
+        ; 开始菜单/搜索面板里的右键菜单（Win11 是 Xaml_WindowedPopupClass 小窗盖在点击点上，不新建可枚举的顶层窗口，
+        ; 前台可能还是「搜索」或变「启动」）、弹出菜单的子菜单（同一个弹窗窗口）：
+        ; 检测到点击点被弹窗盖住后等 ~120ms（画完）再重标；没检测到（如任务栏跳转列表不盖点击点）900ms 兜底重标一次
+        if (ptMenu || cand) {
+            c := ptMenu ? cur : cand
+            if (g_scReCand != c) {
+                g_scReCand := c
+                g_scReCandTick := A_TickCount
+            } else if (A_TickCount - g_scReCandTick >= 120) {
+                SetTimer(ScRehighlightTick, 0)
+                ; ★ 必须把刚弹出的菜单/弹窗句柄显式传进去：托盘溢出浮窗右键菜单弹出时
+                ;   前台会变成 AHK 自己的主窗、溢出浮窗也被还原可见，无参 ScStart() 会错把
+                ;   溢出浮窗当成目标（菜单 #32768 盖在标签上，看起来像「没自动高亮」）
+                RunAsync(() => ScStart(c))
+            }
+            return
+        }
+        ; 只有右键才走 900ms 兜底：左键点任务栏启动程序（cmd.exe 等）可能需要 >900ms 才抢到前台，
+        ; 若此时兜底 ScStart() 会再次进入开始菜单快照模式把任务栏/菜单重新藏起来
+        if (el >= 900 && g_scReRightClick) {
+            SetTimer(ScRehighlightTick, 0)
+            fc := g_scReCand
+            RunAsync(() => ScStart(fc))
+        }
+        return
+    }
+    if (ptMenu || cand || fgNew) {
+        ; 新弹出窗口 / 菜单 / 点击点被新窗口盖住：等它稳定 ~120ms（画完、UIA 树建好）再标
+        ; 优先级：新前台窗口（属性对话框等） > 新弹窗 > 点击点被新窗口盖住
+        tgt := fgNew ? fg : (cand ? cand : cur)
+        c := tgt
+        if (g_scReCand != c) {
+            g_scReCand := c
+            g_scReCandTick := A_TickCount
+        } else if (A_TickCount - g_scReCandTick >= 120) {
+            SetTimer(ScRehighlightTick, 0)
+            if (tgt)
+                ScAutoHighlight(tgt)                   ; 与 SHOW/ACTIVATED 路径共用去重，防止双路触发互相关掉覆盖层
+            else
+                RunAsync(() => ScStart())
+            return
+        }
+        return
+    }
+}
+
+; ============================================================
+; explorer.exe 新窗口自动字母高亮（2027-01-01）
+;   挂在 EventMessageHandler 的 SHOW / ACTIVATED 自动置顶之后：
+;   新出现的 explorer.exe 窗口自动高亮一次（原 WH_KEYBOARD_LL 按键监听方案已撤销）。
+;   SHOW 与 ACTIVATED 会对同一窗口各来一次，用 g_scAutoHlSeen 按句柄去重。
+; ============================================================
+g_scAutoHlSeen := Map()       ; hwnd → 上次自动高亮时间（SHOW/ACTIVATED 与点击重标两条路径共用）
+g_scAutoHlActive := false     ; 当前覆盖层是不是「自动高亮」产生的（区别于用户手动 #d）
+g_scLongAutoHlSeq := 0        ; 长按左Win 自动高亮的任务序号（用于取消过期的等待定时器）
+g_scLongAutoHlAt := 0         ; 上次发起长按自动高亮的时间（防 Restore 与 Up 两路各触发一次互相 toggle）
+g_scSmTries := 0              ; 开始菜单 UIA 收集 0 项时的重试次数（调试日志用）
+g_scStatusText := ""          ; ScCollect 顺带抓到的状态栏文本（「N 个项目」/「正在处理…」）
+g_scTargetStatus := ""        ; ScStart 收集目标窗口时的状态栏文本（导航监听基线用）
+g_scReT0 := 0
+
+ScExplorerAutoHlInit() {
+    global g_scAutoHlSeen, g_scAutoHlActive, g_scReT0
+    g_scAutoHlSeen := Map()
+    g_scAutoHlActive := false
+    g_scReT0 := 0
+}
+
+; 自动高亮统一入口：SHOW/ACTIVATED 置顶后（ScExplorerAutoHl）和点击重标（ScRehighlightTick）
+; 两条路径都会发现同一个新窗口，若各调一次 ScStart/ScStartOneWindow，第二次会命中
+; 「if g_scActive → ScClose()」把第一次刚画出来的覆盖层关掉（实测点「网络」弹出的 #32770
+; 对话框高亮闪一下就没了）。这里用同一份 g_scAutoHlSeen 去重，且同一窗口已在高亮时直接返回，
+; 不复用 #d 手动热键的「再按一次收起」语义。
+ScAutoHighlight(hwnd) {
+    global g_scAutoHlSeen, g_scAutoHlActive, g_scActive, g_scTarget, g_scMenuHwnd
+    if (!hwnd || !DllCall("IsWindow", "ptr", hwnd, "int"))
+        return
+    now := A_TickCount
+    if (g_scAutoHlSeen.Has(hwnd) && now - g_scAutoHlSeen[hwnd] < 2000)
+        return
+    if (g_scActive && (g_scTarget = hwnd || g_scMenuHwnd = hwnd))
+        return
+    g_scAutoHlSeen[hwnd] := now
+    if (g_scAutoHlSeen.Count > 200) {
+        for h, t in g_scAutoHlSeen {
+            if (now - t > 5000)
+                g_scAutoHlSeen.Delete(h)
+        }
+    }
+    if (g_scActive)
+        ScClose()
+    g_scAutoHlActive := true
+    RunAsync(() => ScStart(hwnd, true))
+}
+
+; 长按左Win 弹出系统菜单后自动字母高亮菜单和任务栏（用户长按就是为了操作它们，不必再按 #d）。
+; 等菜单真正到前台再标；若期间触发了慢按 Win+组合键（g_lwinCombo）或菜单已关，就放弃，
+; 避免把慢按 #e/#w/#c 等组合键的菜单关掉流程搅乱。
+ScLongHoldAutoHlSchedule() {
+    global g_scLongAutoHlSeq
+    seq := ++g_scLongAutoHlSeq
+    ; ★ 必须是一次性定时器（负周期）：用正 30 会变成每 30ms 重复触发，
+    ;   且下面用新 lambda 调 SetTimer(..., 0) 根本停不掉原定时器 → 每 1500ms 重跑一次 ScStart
+    ;   把覆盖层 toggle 关掉（「闪一下」），还会残留定时器。
+    SetTimer(() => ScLongHoldAutoHlWait(seq, A_TickCount), -30)
+}
+
+ScLongHoldAutoHlWait(seq, t0, tBase := 0) {
+    global g_scLongAutoHlSeq, g_scActive, g_lwinCombo, g_scAutoHlActive, g_scLongAutoHlAt
+    if (seq != g_scLongAutoHlSeq)
+        return
+    if (!tBase)
+        tBase := t0
+    ; ★ 总时限 900→2500ms：开机后第一次弹开始菜单（冷启动 + 动画 + UIA 建树）实测可能 >0.9s，
+    ;   旧 900ms 直接放弃 = 用户看到「长按左Win 菜单弹出来了但没有字母」
+    if (A_TickCount - tBase > 2500 || g_lwinCombo)
+        return
+    ; ★ 菜单前台已到「搜索」小窗 ≠ 整屏开始菜单窗口已解除 DWM cloak。
+    ;   cloak 未解开时 ScFindStartMenuWindow() 返回 0，ScStart 会拿小搜索窗去收集，
+    ;   拿到 0 个元素或卡住 → 长按后不自动高亮（偶发）。等整屏菜单就绪再触发。
+    if (!IsStartLikeWindow(DllCall("GetForegroundWindow", "ptr")) || !ScFindStartMenuWindow()) {
+        SetTimer(() => ScLongHoldAutoHlWait(seq, t0, tBase), -30)
+        return
+    }
+    ; OnLWinLongHoldRestore 与 $*LWin Up 两路都会调度，且 ScStart 是异步的：
+    ; 若两次都在 g_scActive 置位前通过检查，后会命中 ScStart 的「if g_scActive → ScClose」
+    ; 把刚画出的覆盖层关掉 = 用户看到的「闪一下」。这里用时间戳 + 活动态双重去重。
+    if (g_scActive || A_TickCount - g_scLongAutoHlAt < 1500)
+        return
+    ; 占位标志 g_scAutoHlActive 还亮着但早已超过 1.5s 冷却、覆盖层又没起来：
+    ; 说明上一次自动高亮的 ScStart 中途失败没收尾（旧版会把标志永久留 true → 长按再也不高亮）→ 按过期清掉
+    if (g_scAutoHlActive)
+        g_scAutoHlActive := false
+    g_scLongAutoHlAt := A_TickCount
+    g_scAutoHlActive := true
+    RunAsync(() => ScLongHoldAutoHlRun(seq, tBase))
+}
+
+; 长按自动高亮的实际执行：ScStart 返回 false（开始菜单 UIA 还没建好、收集到 0 个元素等）时
+; 清掉占位标志并在总时限内重试，避免「菜单弹出来了但字母永远不出来」
+ScLongHoldAutoHlRun(seq, tBase) {
+    global g_scLongAutoHlSeq, g_scActive, g_scAutoHlActive, g_scLongAutoHlAt
+    ok := ScStart(0, true)
+    if (ok || g_scActive)
+        return
+    g_scAutoHlActive := false
+    g_scLongAutoHlAt := 0
+    try FileAppend(A_TickCount " longhold-autohl fail seq=" seq " dt=" (A_TickCount - tBase) "`n", A_Temp "\sc_long.log", "UTF-8")
+    if (seq != g_scLongAutoHlSeq || A_TickCount - tBase > 2500)
+        return
+    SetTimer(() => ScLongHoldAutoHlWait(seq, A_TickCount, tBase), -120)
+}
+
+ScExplorerAutoHlSchedule(hwnd) {
+    if (!hwnd)
+        return
+    ; 延迟 150ms：等窗口画完、UIA 树建好，也避免事件回调占住主线程
+    SetTimer(() => ScExplorerAutoHl(hwnd), -150)
+}
+
+ScExplorerAutoHl(hwnd) {
+    global g_scActive, g_lwinHeld, g_scAutoHlActive, g_scTarget, g_scStartMenu
+    if (!hwnd || !DllCall("IsWindow", "ptr", hwnd, "int"))
+        return
+    ; 左Win 长按弹系统菜单中 → 不插手
+    ; ★ 不能用 g_scReT0（点击重标 2500ms）挡：从任务栏缩略图切到「已打开」的资源管理器窗口时
+    ;   ScRehighlightTick 的 fgNew 不成立，只能靠这里的 ACTIVATED 分支兜底
+    if (g_lwinHeld)
+        return
+    ; 提示层开着时：若是自动高亮且对象已不是前台（如先弹出「网络」文件夹、紧接着弹出网络发现
+    ; #32770 对话框），允许换到新前台窗口；用户手动 #d 的高亮不打断
+    if (g_scActive) {
+        if (!g_scAutoHlActive || g_scStartMenu || g_scTarget = DllCall("GetForegroundWindow", "ptr"))
+            return
+    }
+    if (!DllCall("IsWindowVisible", "ptr", hwnd, "int") || DllCall("IsIconic", "ptr", hwnd, "int") || ScWinCloaked(hwnd))
+        return
+    if (IsStartLikeWindow(hwnd) || ScIsImeWindow(hwnd))
+        return
+    try {
+        if (WinGetProcessName("ahk_id " hwnd) != "explorer.exe")
+            return
+    } catch
+        return
+    cls := Buffer(128, 0)
+    DllCall("GetClassNameW", "ptr", hwnd, "ptr", cls, "int", 64)
+    cn := StrGet(cls, "UTF-16")
+    if (cn = "Shell_TrayWnd" || cn = "Shell_SecondaryTrayWnd" || cn = "Progman" || cn = "WorkerW"
+        || cn = "TaskListThumbnailWnd" || cn = "Xaml_WindowedPopupClass" || cn = "SysShadow"
+        || cn = "tooltips_class32" || cn = "Static" || cn = "ScHintOverlay" || cn = "#32768"
+        || cn = "NotifyIconOverflowWindow")
+        ; 托盘溢出浮窗在 band 6，由 ScStart 的快照模式专门处理；
+        ; 这里若放进 ScIsInputFocus 的 UIA 调用，会在它还原/右键菜单出现时卡死主线程
+        return
+    ; 输入状态（如 Win+R 的「运行」对话框也是 explorer.exe）不高亮
+    if (ScIsInputFocus(hwnd))
+        return
+    ScAutoHighlight(hwnd)
+}
+
+; 窗口是否处于「输入状态」：焦点子控件是 Edit/TextBox/RichEdit/ComboBox、
+; 有闪烁插入符，或 UIA 焦点元素支持 ValuePattern / 是 Edit、ComboBox。
+ScIsInputFocus(h) {
+    pid := 0
+    tid := DllCall("GetWindowThreadProcessId", "ptr", h, "uint*", &pid, "uint")
+    gi := Buffer(72, 0)                       ; GUITHREADINFO (x64)
+    NumPut("uint", 72, gi, 0)
+    if (DllCall("GetGUIThreadInfo", "uint", tid, "ptr", gi, "int")) {
+        flags := NumGet(gi, 4, "uint")
+        focus := NumGet(gi, 16, "ptr")
+        caret := NumGet(gi, 48, "ptr")
+        if (focus) {
+            cls := Buffer(128, 0)
+            DllCall("GetClassNameW", "ptr", focus, "ptr", cls, "int", 64)
+            cn := StrGet(cls, "UTF-16")
+            if (cn = "Edit" || cn = "TextBox" || InStr(cn, "RichEdit") = 1 || InStr(cn, "ComboBox") = 1)
+                return true
+        }
+        if (caret && (flags & 1))             ; GUI_CARETBLINKING
+            return true
+    }
+    if (DllCall("GetForegroundWindow", "ptr") = h && SkUIAIsEdit())
+        return true
+    return false
+}
+
+; 标签分配：≤26 个 → 全部单字母 a..z；>26 个 → 全部双字母 aa..zz（不混用）
+ScAssignLabels() {
+    global g_scItems
+    two := (g_scItems.Length > 26)
+    n := 0
+    for it in g_scItems {
+        if (!two)
+            it.label := Chr(97 + n)
+        else
+            it.label := Chr(97 + (n // 26)) . Chr(97 + Mod(n, 26))
+        n += 1
+    }
+}
+
+; 插入排序：先按 t（上→下），再按 l（左→右）
+ScSortItems(a) {
+    n := a.Length
+    Loop n - 1 {
+        i := A_Index + 1
+        cur := a[i]
+        j := i - 1
+        while (j >= 1 && (a[j].t > cur.t || (a[j].t = cur.t && a[j].l > cur.l))) {
+            a[j + 1] := a[j]
+            j -= 1
+        }
+        a[j + 1] := cur
+    }
+}
+
+ScIsClickableType(ct) {
+    switch ct {
+        case 50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013, 50015, 50016, 50019, 50024, 50029, 50031:
+            return true
+    }
+    return false
+}
+
+; 读 BOOL 型 UIA 属性（VARIANT VT_BOOL=11，值在偏移 8 的 short）。读不到返回 -1。
+ScUIABoolProp(pElem, propId) {
+    v := Buffer(24, 0)
+    if (DllCall(SkVtbl(pElem, 10), "ptr", pElem, "int", propId, "ptr", v, "int") != 0)
+        return -1
+    if (NumGet(v, 0, "ushort") != 11)
+        return -1
+    return NumGet(v, 8, "short")
+}
+
+; 是否该跑像素检测：UIA 空壳窗口才跑
+;   - 非开始菜单模式，且有可见区域
+;   - UIA 可点元素 <= 30 个（同花顺主窗 28 个：菜单栏 + 窗口按钮 + 短线精灵工具条）
+;   - 窗口 >= 600x400（排除小浮窗/对话框）
+;   - UIA 元素落在窗口内部（去掉顶部 50px 菜单/标题栏、底部 50px 状态栏）的面积占比 < 1.5%
+;     （同花顺 0.4%；Chrome 等 8%+，不会误触发）
+ScPixelsWanted(hwnd, items, parts) {
+    global g_scStartMenu
+    if (g_scStartMenu || parts.Length = 0)
+        return false
+    if (items.Length > 30)
+        return false
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id" hwnd)
+    catch
+        return false
+    if (ww * wh < 240000)
+        return false
+    ia := 0
+    for it in items {
+        if (it.l > wx + 6 && it.r < wx + ww - 6 && it.t > wy + 50 && it.b < wy + wh - 50)
+            ia += (it.r - it.l) * (it.b - it.t)
+    }
+    return (ia / (ww * wh) < 0.015)
+}
+
+; 自绘窗口 UIA 元素缓存：命中条件 = 同一 hwnd 且窗口矩形没变（菜单栏/窗口按钮相对窗口固定）
+ScUiaCacheGet(hwnd) {
+    global g_scUiaCache
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id" hwnd)
+    catch
+        return []
+    for e in g_scUiaCache {
+        if (e.hwnd = hwnd && e.x = wx && e.y = wy && e.w = ww && e.h = wh) {
+            out := []
+            for it in e.items {
+                out.Push({elem: 0, ct: it.ct, l: it.l, t: it.t, r: it.r, b: it.b
+                    , cx: it.cx, cy: it.cy, label: "", nm: "", win: 0, tb: 0, thumb: 0, px: 0, mc: 1})
+            }
+            return out
+        }
+    }
+    return []
+}
+
+ScUiaCachePut(hwnd, items) {
+    global g_scUiaCache
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id" hwnd)
+    catch
+        return
+    rec := {hwnd: hwnd, x: wx, y: wy, w: ww, h: wh, items: []}
+    for it in items
+        rec.items.Push({ct: it.ct, l: it.l, t: it.t, r: it.r, b: it.b, cx: it.cx, cy: it.cy})
+    while (g_scUiaCache.Length >= 4)
+        g_scUiaCache.RemoveAt(1)
+    g_scUiaCache.Push(rec)
+}
+
+; 拉起像素检测常驻助手 Z:\sc_px.py（无参数 = 命名管道服务模式；与一次性命令行是同一个文件）（3 秒内不重复尝试；助手自己会在主脚本退出后退出）
+ScPxSrvEnsure() {
+    global g_scPxSrvLast
+    if (A_TickCount - g_scPxSrvLast < 3000)
+        return
+    g_scPxSrvLast := A_TickCount
+    try Run('C:\Python314\python.exe "Z:\sc_px.py"', , "Hide")
+}
+
+; 像素检测命名管道客户端：向常驻助手 \\.\pipe\sc_px_srv_v1 发一行请求并读回结果（一问一答，按需调用）
+; 请求："l t r b parts`n"；响应：每行 "l t r b [r|c]"，服务端写完断开（读到 EOF 即结束）
+; 返回 true=成功（resp 可为空串=确实没检出），false=失败（助手不在/忙/超时，由调用方走一次性兜底）
+; 用 OVERLAPPED + 事件等待：超时 timeoutMs 自动放弃，助手异常时不会卡住主线程
+ScPxPipeCall(req, &resp, timeoutMs := 400) {
+    static PIPE_NAME := "\\.\pipe\sc_px_srv_v1"
+    resp := ""
+    tm := A_TickCount
+    h := 0
+    loop {
+        h := DllCall("CreateFileW", "wstr", PIPE_NAME, "uint", 0xC0000000, "uint", 0, "ptr", 0, "uint", 3, "uint", 0x40000000, "ptr", 0, "ptr")
+        if (h && h != -1)
+            break
+        err := A_LastError
+        if (err = 231) {          ; ERROR_PIPE_BUSY：助手正处理上一个请求
+            if (A_TickCount - tm >= timeoutMs)
+                return false
+            DllCall("WaitNamedPipeW", "wstr", PIPE_NAME, "uint", 20)
+            continue
+        }
+        return false              ; 2=管道不存在（助手未运行）等
+    }
+    ev := DllCall("CreateEventW", "ptr", 0, "int", 1, "int", 0, "ptr", 0, "ptr")
+    ov := Buffer(32, 0)
+    NumPut("ptr", ev, ov, A_PtrSize * 3)
+    ; 发送请求（UTF-8，一行，换行结尾）
+    payload := req "`n"
+    n := StrPut(payload, "UTF-8") - 1
+    wbuf := Buffer(n + 1, 0)
+    StrPut(payload, wbuf, "UTF-8")
+    wr := 0
+    ok := DllCall("WriteFile", "ptr", h, "ptr", wbuf, "uint", n, "uint*", &wr, "ptr", ov, "int")
+    if (!ok && A_LastError = 997) {     ; ERROR_IO_PENDING
+        DllCall("WaitForSingleObject", "ptr", ev, "uint", timeoutMs)
+        DllCall("GetOverlappedResult", "ptr", h, "ptr", ov, "uint*", &wr, "int", 0)
+    }
+    ; 循环读回响应，直到服务端断开（ReadFile 返回 0 且非 IO_PENDING）
+    rbuf := Buffer(65536)
+    deadline := A_TickCount + timeoutMs
+    loop {
+        left := deadline - A_TickCount
+        if (left <= 0)
+            break
+        DllCall("ResetEvent", "ptr", ev)
+        rd := 0
+        ok := DllCall("ReadFile", "ptr", h, "ptr", rbuf, "uint", 65536, "uint*", &rd, "ptr", ov, "int")
+        if (!ok) {
+            if (A_LastError = 997) {
+                w := DllCall("WaitForSingleObject", "ptr", ev, "uint", left, "uint")
+                if (w != 0) {          ; 超时或异常 → 放弃本次（仍按已读到的内容返回）
+                    DllCall("CancelIoEx", "ptr", h, "ptr", ov)
+                    break
+                }
+                got := 0
+                if (!DllCall("GetOverlappedResult", "ptr", h, "ptr", ov, "uint*", &got, "int", 0))
+                    break
+                rd := got
+            } else {
+                break                  ; ERROR_BROKEN_PIPE(109)/ERROR_PIPE_NOT_CONNECTED(233)：服务端已断开
+            }
+        }
+        if (rd = 0)
+            break
+        resp .= StrGet(rbuf, rd, "UTF-8")
+    }
+    DllCall("CloseHandle", "ptr", h)
+    if (ev)
+        DllCall("CloseHandle", "ptr", ev)
+    return true
+}
+
+; 像素检测（自绘界面）：抓屏 + 找矩形可点区域，返回与 ScCollect 同结构的 items（px:1）
+; 抓屏范围 = parts 的包围盒；被其它窗口挡住的部分不在 parts 里，脚本里按可见比例 >=85% 过滤掉
+; 快路径：命名管道直接问常驻助手（按需一问一答，空闲 0 轮询、0 CPU，~30-50ms）；助手不在/超时 → 退回一次性启动 sc_px.py（~300ms）并把助手拉起来
+ScCollectPixels(hwnd, parts) {
+    items := []
+    try {
+        l0 := 100000, t0 := 100000, r0 := -100000, b0 := -100000, ps := ""
+        for p in parts {
+            if (p[3] <= p[1] || p[4] <= p[2])
+                continue
+            if (p[1] < l0)
+                l0 := p[1]
+            if (p[2] < t0)
+                t0 := p[2]
+            if (p[3] > r0)
+                r0 := p[3]
+            if (p[4] > b0)
+                b0 := p[4]
+            ps .= (ps = "" ? "" : ";") p[1] "," p[2] "," p[3] "," p[4]
+        }
+        if (r0 - l0 < 60 || b0 - t0 < 60)
+            return items
+        ; 1) 常驻助手：命名管道发请求，同步读回结果
+        txt := ""
+        if !ScPxPipeCall(l0 " " t0 " " r0 " " b0 " " ps, &txt, 400) {
+            ; 2) 兜底：一次性启动 sc_px.py（并确保助手起来）
+            ScPxSrvEnsure()
+            out := A_Temp "\sc_px_out.txt"
+            try FileDelete(out)
+            cmd := 'C:\Python314\python.exe "Z:\sc_px.py" "' out '" ' l0 " " t0 " " r0 " " b0 ' "' ps '"'
+            ; 注：Run 返回空 PID 也可能已启动，不要以 PID 判断；以 out 文件出现为准
+            Run(cmd, , "Hide")
+            tm := A_TickCount
+            while (!FileExist(out) && A_TickCount - tm < 3000)
+                Sleep 15
+            if !FileExist(out)
+                return items
+            Sleep 5
+            txt := FileRead(out, "UTF-8")
+        }
+        for line in StrSplit(txt, "`n", "`r") {
+            if (Trim(line) = "")
+                continue
+            f := StrSplit(Trim(line), " ")
+            if (f.Length < 4)
+                continue
+            l := Integer(f[1]), t := Integer(f[2]), r := Integer(f[3]), b := Integer(f[4])
+            if (r - l < 10 || b - t < 10)
+                continue
+            rk := 0                        ; 列表行标记：1=行首是行号（整行可点，标签放行首） 2=行首是代码列（窄标签放行首）
+            if (f.Length >= 5) {
+                if (f[5] = "r")
+                    rk := 1
+                else if (f[5] = "c")
+                    rk := 2
+            }
+            items.Push({elem: 0, ct: 0, l: l, t: t, r: r, b: b, cx: (l + r) // 2, cy: (t + b) // 2, label: "", nm: "", win: 0, tb: 0, thumb: 0, px: 1, mc: 0, row: rk})
+        }
+    }
+    return items
+}
+
+ScCollect(hwnd) {
+    global g_scStatusText
+    g_scStatusText := ""
+    items := []
+    pUIA := SkUIACreate()
+    if !pUIA
+        return items
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+    catch
+        return items
+    if (ww < 50 || wh < 50)
+        return items
+    pRoot := 0
+    if (DllCall(SkVtbl(pUIA, 6), "ptr", pUIA, "ptr", hwnd, "ptr*", &pRoot, "int") != 0 || !pRoot)
+        return items
+    pCond := 0
+    DllCall(SkVtbl(pUIA, 21), "ptr", pUIA, "ptr*", &pCond, "int")
+    pArr := 0
+    hr := DllCall(SkVtbl(pRoot, 6), "ptr", pRoot, "int", 4, "ptr", pCond, "ptr*", &pArr, "int")
+    if (pCond)
+        DllCall(SkVtbl(pCond, 2), "ptr", pCond, "int")
+    DllCall(SkVtbl(pRoot, 2), "ptr", pRoot, "int")
+    if (hr != 0 || !pArr)
+        return items
+    len := 0
+    DllCall(SkVtbl(pArr, 3), "ptr", pArr, "int*", &len, "int")
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    Loop len {
+        pElem := 0
+        DllCall(SkVtbl(pArr, 4), "ptr", pArr, "int", A_Index - 1, "ptr*", &pElem, "int")
+        if !pElem
+            continue
+        keep := false
+        ct := SkUIAIntProp(pElem, 30003)
+        if (ct = 50020) {
+            ; 状态栏文本（资源管理器底部「N 个项目」/ 加载中「正在处理…」）：导航监听用来判断文件夹是否加载完
+            nmT := SkUIAStrProp(pElem, 30005)
+            if (nmT != "" && (InStr(nmT, "项目") || InStr(nmT, "正在") || InStr(nmT, "处理") || InStr(nmT, "计算")))
+                g_scStatusText := nmT
+        }
+        if ScIsClickableType(ct) {
+            ; ★ 先取矩形（后面总要用），并提前丢掉「被列表项包住的 Edit」：资源管理器详细信息视图里
+            ;   每个单元格（UIProperty）都暴露成一个 Edit，几百个全读 IsOffscreen/IsEnabled 要白花 ~100ms；
+            ;   外层 ListItem/DataItem 在 UIA 树里排在它前面、已在 items 里 → 直接按矩形包含关系跳过
+            rc := Buffer(16, 0)
+            if (DllCall(SkVtbl(pElem, 43), "ptr", pElem, "ptr", rc, "int") = 0) {
+                l := NumGet(rc, 0, "int"), t := NumGet(rc, 4, "int")
+                r := NumGet(rc, 8, "int"), b := NumGet(rc, 12, "int")
+                dropIn := false
+                if (ct = 50004) {
+                    for jt in items {
+                        if ((jt.ct = 50007 || jt.ct = 50029 || jt.ct = 50024 || jt.ct = 50019 || jt.ct = 50011)
+                            && l >= jt.l - 10 && t >= jt.t - 10 && r <= jt.r + 10 && b <= jt.b + 10) {
+                            dropIn := true
+                            break
+                        }
+                    }
+                }
+                if (!dropIn) {
+                    off := ScUIABoolProp(pElem, 30022)      ; IsOffscreen
+                    en := ScUIABoolProp(pElem, 30010)       ; IsEnabled（取不到按可用处理）
+                    if (off = 0 && en != 0 && r > l && b > t && r > vx && b > vy && l < vx + vw && t < vy + vh
+                        && r > wx && b > wy && l < wx + ww && t < wy + wh) {
+                        keep := true
+                        ; 详细信息列表的整行项（ListItem/DataItem 横跨整行，如资源管理器文件列表）：
+                        ; 记下文件名，标签画在文件名后面而不是整行居中（居中会落到别的列上）
+                        rowNm := ""
+                        if ((ct = 50007 || ct = 50029) && (r - l) > 200 && (r - l) > 4 * (b - t) && (b - t) <= 44)
+                            rowNm := SkUIAStrProp(pElem, 30005)   ; UIA_NamePropertyId
+                        items.Push({elem: pElem, ct: ct, l: l, t: t, r: r, b: b
+                            , cx: (l + r) // 2, cy: (t + b) // 2, label: "", nm: rowNm, win: 0, tb: 0, thumb: 0, px: 0, mc: 0})
+                    }
+                }
+            }
+        }
+        if !keep
+            DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")
+        if (items.Length >= 676)
+            break
+    }
+    DllCall(SkVtbl(pArr, 2), "ptr", pArr, "int")
+    ; 去掉「被列表项/数据项包住的 Edit」：资源管理器每个单元格同时暴露
+    ; ListItem/DataItem 和里面的 Edit，两个都标太密，只留外层那个。
+    filtered := []
+    for it in items {
+        drop := false
+        if (it.ct = 50004) {
+            for jt in items {
+                if (jt.ct = 50007 || jt.ct = 50029 || jt.ct = 50024 || jt.ct = 50019 || jt.ct = 50011) {
+                    if (it.l >= jt.l - 10 && it.t >= jt.t - 10 && it.r <= jt.r + 10 && it.b <= jt.b + 10) {
+                        drop := true
+                        break
+                    }
+                }
+            }
+        }
+        if drop {
+            DllCall(SkVtbl(it.elem, 2), "ptr", it.elem, "int")
+            continue
+        }
+        filtered.Push(it)
+    }
+    items := filtered
+    ; ★ 嵌套的可点控件去重（如 Tauri/Electron/WebView2 的 ListItem 包着同尺寸 Button）：
+    ;   两者中心点完全相同、点击目标也一样，留两个会让画标签时的重叠避让把后一个一路往下推
+    ;   （8 次 ×22px），把这一行连同后面几行的字母挤到别处，看起来像漏标
+    dedup := []
+    for it in items {
+        dup := false
+        for ex in dedup {
+            if (Abs(it.cx - ex.cx) <= 4 && Abs(it.cy - ex.cy) <= 4) {
+                dup := true
+                break
+            }
+        }
+        if (dup) {
+            if (it.elem)
+                DllCall(SkVtbl(it.elem, 2), "ptr", it.elem, "int")
+            continue
+        }
+        dedup.Push(it)
+    }
+    items := dedup
+    ScSortItems(items)
+    return items
+}
+
+; ---------------- 其它可见窗口（每个窗口 1 个标签，点了切过去） ----------------
+; 返回 [{elem:0, ct:0, l,t,r,b, cx,cy, label:"", win: hwnd, wtitle}]
+; 筛选：顶层窗口、可见、未最小化、非工具窗口、未被 DWM 隐藏、有标题、和屏幕有交集；
+; 标签位置 = 扣掉所有上层可见窗口后剩下的最大矩形中心（完全被盖住的不算）。
+; 注意 EnumWindows 的顺序就是 z 序（最上层在前）。
+g_scEnumAll := []
+
+ScEnumProc(hwnd, lParam) {
+    global g_scEnumAll
+    try {
+        rc := Buffer(16, 0)
+        if DllCall("GetWindowRect", "ptr", hwnd, "ptr", rc, "int")
+            g_scEnumAll.Push([hwnd, NumGet(rc, 0, "int"), NumGet(rc, 4, "int")
+                , NumGet(rc, 8, "int"), NumGet(rc, 12, "int")])
+    }
+    return 1
+}
+
+; 从矩形 rc 里扣掉 occ，返回剩余矩形列表（每项 [l,t,r,b]）
+ScRectSubtract(rc, occ) {
+    out := []
+    if (occ[3] <= rc[1] || occ[1] >= rc[3] || occ[4] <= rc[2] || occ[2] >= rc[4]) {
+        out.Push(rc)
+        return out
+    }
+    if (occ[2] > rc[2])
+        out.Push([rc[1], rc[2], rc[3], occ[2]])       ; 上方
+    if (occ[4] < rc[4])
+        out.Push([rc[1], occ[4], rc[3], rc[4]])       ; 下方
+    mt := Max(rc[2], occ[2]), mb := Min(rc[4], occ[4])
+    if (occ[1] > rc[1])
+        out.Push([rc[1], mt, occ[1], mb])             ; 左侧
+    if (occ[3] < rc[3])
+        out.Push([occ[3], mt, rc[3], mb])             ; 右侧
+    return out
+}
+
+ScCollectWindows(activeHwnd) {
+    global g_scEnumAll
+    g_scEnumAll := []
+    cb := CallbackCreate(ScEnumProc, "F", 2)
+    DllCall("EnumWindows", "ptr", cb, "ptr", 0)
+    CallbackFree(cb)
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    myPid := DllCall("GetCurrentProcessId", "uint")
+    out := []
+    occs := []                    ; 已处理过的上层可见窗口矩形（按 z 序累积）
+    for w in g_scEnumAll {
+        hwnd := w[1], l := w[2], t := w[3], r := w[4], b := w[5]
+        if (r <= l || b <= t)
+            continue
+        ; 跳过本脚本自己的窗口（ToolTip / 提示小窗等都是 AutoHotkeyGUI，会被误当成可见窗口）
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "ptr", hwnd, "uint*", &pid)
+        if (pid = myPid)
+            continue
+        if !DllCall("IsWindowVisible", "ptr", hwnd, "int")
+            continue
+        if DllCall("IsIconic", "ptr", hwnd, "int")
+            continue
+        if (r <= vx || l >= vx + vw || b <= vy || t >= vy + vh)
+            continue
+        cloaked := 0
+        try DllCall("dwmapi\DwmGetWindowAttribute", "ptr", hwnd, "int", 14, "int*", &cloaked, "int", 4)
+        if (cloaked)
+            continue
+        clsBuf := Buffer(256, 0)
+        DllCall("GetClassNameW", "ptr", hwnd, "ptr", clsBuf, "int", 255)
+        cname := StrGet(clsBuf)
+        if (cname = "Progman" || cname = "WorkerW" || cname = "Shell_TrayWnd" || cname = "Shell_SecondaryTrayWnd"
+            || cname = "Windows.UI.Core.CoreWindow" || cname = "MultitaskingViewFrame" || cname = "ForegroundStaging"
+            || cname = "ApplicationManager_DesktopShellWindow" || cname = "Static")
+            continue
+        tbuf := Buffer(512, 0)
+        DllCall("GetWindowTextW", "ptr", hwnd, "ptr", tbuf, "int", 255)
+        title := StrGet(tbuf)
+        ex := DllCall("GetWindowLongPtrW", "ptr", hwnd, "int", -20, "ptr")
+        if (hwnd != activeHwnd) {
+            if (title = "" || (ex & 0x80))        ; 无标题 / WS_EX_TOOLWINDOW → 跳过
+                continue
+            if (ex & 0x20)                        ; WS_EX_TRANSPARENT 点击穿透的透明覆盖层（如天狼50 的 TLBrowser，和主窗同 rect）：
+                continue                          ; 激活不了、也不是「别的窗口」，不出蓝标签也不当遮挡物
+        }
+        rc := [l, t, r, b]
+        if (hwnd = activeHwnd) {
+            occs.Push(rc)
+            continue
+        }
+        if (ex & 0x08000000) {                    ; WS_EX_NOACTIVATE：激活不了，只当遮挡物
+            occs.Push(rc)
+            continue
+        }
+        ; 扣掉所有上层可见窗口，取剩下最大的一块
+        parts := [rc]
+        for oc in occs {
+            nxt := []
+            for p in parts {
+                subs := ScRectSubtract(p, oc)
+                for q in subs
+                    nxt.Push(q)
+            }
+            parts := nxt
+            if (parts.Length = 0)
+                break
+        }
+        occs.Push(rc)
+        if (parts.Length = 0)
+            continue
+        best := 0, bestA := 0
+        for p in parts {
+            a := (p[3] - p[1]) * (p[4] - p[2])
+            if (a > bestA)
+                bestA := a, best := p
+        }
+        if (bestA < 4000 || (best[3] - best[1]) < 44 || (best[4] - best[2]) < 26)
+            continue
+        out.Push({elem: 0, ct: 0, l: best[1], t: best[2], r: best[3], b: best[4]
+            , cx: (best[1] + best[3]) // 2, cy: (best[2] + best[4]) // 2
+            , label: "", nm: "", win: hwnd, wtitle: title, tb: 0, thumb: 0, px: 0, mc: 0})
+    }
+    return out
+}
+
+; 是否是资源管理器窗口 / 桌面（explorer.exe）里的文件（夹）项：
+; 这类 UIA 项（ListItem 50007 / DataItem 50029）单击只是选中，双击才打开。
+; 只认资源管理器主窗 CabinetWClass 与桌面 Progman/WorkerW（属性对话框 #32770 等不算）。
+ScIsExplorerFileItem(it) {
+    global g_scTarget
+    if (!g_scTarget || !(it.ct = 50007 || it.ct = 50029))
+        return false
+    if (!DllCall("IsWindow", "ptr", g_scTarget, "int"))
+        return false
+    cls := Buffer(128, 0)
+    if (!DllCall("GetClassNameW", "ptr", g_scTarget, "ptr", cls, "int", 64))
+        return false
+    cn := StrGet(cls, "UTF-16")
+    if (cn != "CabinetWClass" && cn != "Progman" && cn != "WorkerW")
+        return false
+    try {
+        if (WinGetProcessName("ahk_id " g_scTarget) != "explorer.exe")
+            return false
+    } catch {
+        return false
+    }
+    return true
+}
+
+; ---------------- 资源管理器：进入文件夹后等文件列表加载完再自动字母高亮（2027-01-02） ----------------
+; 在资源管理器窗口里用字母选中文件夹（或左侧树节点）→ 双击/单击后同一个窗口导航到新文件夹，
+; 前台窗口句柄不变，ScRehighlightTick 的「新前台窗口」检测抓不到 → 单独盯着这个窗口：
+; 先等标题/列表变化（导航发生），再等文件列表不再变化（加载完成，像 D:\迅雷下载 这种慢目录
+; 会逐步出项，必须等稳定，否则标签打在旧/半截列表上），最后自动字母高亮一次。
+g_exNavHwnd := 0
+g_exNavBase := ""
+g_exNavLast := ""
+g_exNavStable := 0
+g_exNavPhase := 0
+g_exNavT0 := 0
+g_exNavNavAt := 0
+g_exNavBaseTitle := ""
+g_exNavTp := 0
+g_exLstHwnd := 0
+g_exDuiHwnd := 0
+g_exCondText := 0
+g_exProbeStatus := ""
+g_exProbeFileN := 0
+g_exProbeMaxB := 0
+g_exProbeRowH := 0
+g_exProbeViewB := 0
+g_exProbeViewL := 0
+g_exProbeViewT := 0
+g_exProbeViewR := 0
+g_exProbeItems := []
+g_exProbeItemsHwnd := 0
+g_exChrome := 0
+g_exNavAllowHybrid := false
+
+; 资源管理器主窗（explorer.exe 的 CabinetWClass）
+ScIsExplorerWindow(h) {
+    if (!h || !DllCall("IsWindow", "ptr", h, "int"))
+        return false
+    cls := Buffer(128, 0)
+    if (!DllCall("GetClassNameW", "ptr", h, "ptr", cls, "int", 64))
+        return false
+    if (StrGet(cls, "UTF-16") != "CabinetWClass")
+        return false
+    try {
+        if (WinGetProcessName("ahk_id " h) != "explorer.exe")
+            return false
+    } catch {
+        return false
+    }
+    return true
+}
+
+; 轻量探测（导航监听专用，~15-20ms 一次；全窗 ScCollect 要 ~140ms，太慢）：
+; 只查内容区子窗口：CabinetWClass → ShellTabWindowClass → DUIViewWndClassName → DirectUIHWND
+;   DirectUIHWND 的直接子元素里 ClassName=UIItemsView 的那个才是文件列表（其余是树视图/属性/查看模式…）；
+;   状态栏文本「N 个项目 / 正在处理…」在 DUIViewWndClassName 子树里（Text 50020，只有一个）。
+; 返回签名 = 窗口标题 + 文件列表里已实例化的 ListItem/DataItem 名字与矩形；
+; 同时更新 g_exProbeStatus（状态栏文本）与 g_exProbeFileN（列表项数）。
+
+; 状态栏 Text 条件（ControlType=50020），建一次缓存复用
+ScExTextCond(pUIA) {
+    global g_exCondText
+    if g_exCondText
+        return g_exCondText
+    v := Buffer(24, 0)
+    NumPut("ushort", 3, v, 0)       ; VT_I4
+    NumPut("int", 50020, v, 8)      ; UIA_TextControlTypeId
+    pCond := 0
+    if (DllCall(SkVtbl(pUIA, 23), "ptr", pUIA, "int", 30003, "ptr", v, "ptr*", &pCond, "int") = 0 && pCond)
+        g_exCondText := pCond
+    return pCond
+}
+
+ScExProbe(hwnd) {
+    global g_exLstHwnd, g_exDuiHwnd, g_exProbeStatus, g_exProbeFileN, g_exProbeMaxB, g_exProbeRowH, g_exProbeViewB
+    global g_exProbeViewL, g_exProbeViewT, g_exProbeViewR, g_exProbeItems, g_exProbeItemsHwnd
+    g_exProbeStatus := ""
+    g_exProbeFileN := 0
+    g_exProbeMaxB := 0
+    g_exProbeRowH := 0
+    g_exProbeViewB := 0
+    g_exProbeViewL := 0
+    g_exProbeViewT := 0
+    g_exProbeViewR := 0
+    g_exProbeItems := []
+    g_exProbeItemsHwnd := hwnd
+    tbuf := Buffer(512, 0)
+    DllCall("GetWindowTextW", "ptr", hwnd, "ptr", tbuf, "int", 255)
+    sig := StrGet(tbuf) "|"
+    lst := g_exLstHwnd, dui := g_exDuiHwnd
+    if (!lst || !DllCall("IsWindow", "ptr", lst, "int")) {
+        stab := DllCall("FindWindowExW", "ptr", hwnd, "ptr", 0, "wstr", "ShellTabWindowClass", "ptr", 0, "ptr")
+        dui := stab ? DllCall("FindWindowExW", "ptr", stab, "ptr", 0, "wstr", "DUIViewWndClassName", "ptr", 0, "ptr") : 0
+        lst := dui ? DllCall("FindWindowExW", "ptr", dui, "ptr", 0, "wstr", "DirectUIHWND", "ptr", 0, "ptr") : 0
+        g_exLstHwnd := lst, g_exDuiHwnd := dui
+    }
+    pUIA := SkUIACreate()
+    if !pUIA
+        return sig
+    if (!lst) {
+        g_exProbeStatus := ScExStatusText(pUIA, dui, 0)
+        return sig
+    }
+    lr := Buffer(16, 0)
+    if (DllCall("GetWindowRect", "ptr", lst, "ptr", lr, "int")) {
+        g_exProbeViewL := NumGet(lr, 0, "int")
+        g_exProbeViewT := NumGet(lr, 4, "int")
+        g_exProbeViewR := NumGet(lr, 8, "int")
+        g_exProbeViewB := NumGet(lr, 12, "int")
+    }
+    ; 文件列表：在 DirectUIHWND 的直接子元素里找 ClassName=UIItemsView 的那个，再读它的子项
+    pLst := 0
+    if (DllCall(SkVtbl(pUIA, 6), "ptr", pUIA, "ptr", lst, "ptr*", &pLst, "int") != 0 || !pLst) {
+        g_exProbeStatus := ScExStatusText(pUIA, dui, 0)
+        return sig
+    }
+    pTrue := 0
+    DllCall(SkVtbl(pUIA, 21), "ptr", pUIA, "ptr*", &pTrue, "int")
+    pView := 0
+    pArr := 0
+    hr := DllCall(SkVtbl(pLst, 6), "ptr", pLst, "int", 2, "ptr", pTrue, "ptr*", &pArr, "int")
+    if (hr = 0 && pArr) {
+        len := 0
+        DllCall(SkVtbl(pArr, 3), "ptr", pArr, "int*", &len, "int")
+        Loop len {
+            pElem := 0
+            DllCall(SkVtbl(pArr, 4), "ptr", pArr, "int", A_Index - 1, "ptr*", &pElem, "int")
+            if (!pElem)
+                continue
+            if (pView = 0 && SkUIAStrProp(pElem, 30012) = "UIItemsView")   ; UIA_ClassNamePropertyId=30012
+                pView := pElem
+            else
+                DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")
+        }
+        DllCall(SkVtbl(pArr, 2), "ptr", pArr, "int")
+    }
+    if (pView) {
+        pArr2 := 0
+        hr2 := DllCall(SkVtbl(pView, 6), "ptr", pView, "int", 2, "ptr", pTrue, "ptr*", &pArr2, "int")
+        if (hr2 = 0 && pArr2) {
+            len2 := 0
+            DllCall(SkVtbl(pArr2, 3), "ptr", pArr2, "int*", &len2, "int")
+            Loop len2 {
+                pElem := 0
+                DllCall(SkVtbl(pArr2, 4), "ptr", pArr2, "int", A_Index - 1, "ptr*", &pElem, "int")
+                if (!pElem)
+                    continue
+                ct := SkUIAIntProp(pElem, 30003)
+                if (ct = 50007 || ct = 50029) {
+                    rc := Buffer(16, 0)
+                    if (DllCall(SkVtbl(pElem, 43), "ptr", pElem, "ptr", rc, "int") = 0) {
+                        g_exProbeFileN += 1
+                        il := NumGet(rc, 0, "int"), itop := NumGet(rc, 4, "int"), ir := NumGet(rc, 8, "int")
+                        ib := NumGet(rc, 12, "int"), ih := ib - itop
+                        if (ib > g_exProbeMaxB)
+                            g_exProbeMaxB := ib
+                        if (ih > 0 && (g_exProbeRowH = 0 || ih < g_exProbeRowH))
+                            g_exProbeRowH := ih
+                        inm := SkUIAStrProp(pElem, 30005)
+                        sig .= ct ":" inm ":" il "," itop "," ir "," ib ";"
+                        ; 自动高亮混合快路径直接用这份结果当文件列表项（省掉整窗 ScCollect ~125ms）
+                        rowNm := ((ir - il) > 200 && (ir - il) > 4 * ih && ih <= 44) ? inm : ""
+                        g_exProbeItems.Push({ct: ct, l: il, t: itop, r: ir, b: ib, nm: rowNm})
+                    }
+                }
+                DllCall(SkVtbl(pElem, 2), "ptr", pElem, "int")
+            }
+            DllCall(SkVtbl(pArr2, 2), "ptr", pArr2, "int")
+        }
+        DllCall(SkVtbl(pView, 2), "ptr", pView, "int")
+    }
+    if (pTrue)
+        DllCall(SkVtbl(pTrue, 2), "ptr", pTrue, "int")
+    DllCall(SkVtbl(pLst, 2), "ptr", pLst, "int")
+    ; 状态栏文本（列表项统计之后读：fileN=0 时要额外找「正在处理...」之类的忙碌文本，判断是否还在加载）
+    g_exProbeStatus := ScExStatusText(pUIA, dui, g_exProbeFileN)
+    return sig
+}
+
+; 读状态栏文本（DUIViewWndClassName 子树里的 Text 控件）。
+; ★ 列表为空（fileN=0）时不能只看 FindFirst 拿到的第一个 Text：资源管理器加载慢目录
+;   （实测进入 D://迅雷下载 91 项）时会同时出现「0 个项目」和「正在处理...」两个 Text，
+;   FindFirst 常拿到「0 个项目」→ 会被当成空文件夹提前放行（覆盖层只有外壳、文件行没标签）。
+;   fileN=0 时遍历全部 Text，只要有「正在/处理/计算/加载/读取」就优先返回它。
+ScExStatusText(pUIA, dui, fileN) {
+    if (!dui)
+        return ""
+    pDui := 0
+    if (DllCall(SkVtbl(pUIA, 6), "ptr", pUIA, "ptr", dui, "ptr*", &pDui, "int") != 0 || !pDui)
+        return ""
+    st := ""
+    pCond := ScExTextCond(pUIA)
+    if (pCond) {
+        pTxt := 0
+        if (DllCall(SkVtbl(pDui, 5), "ptr", pDui, "int", 4, "ptr", pCond, "ptr*", &pTxt, "int") = 0 && pTxt) {
+            st := SkUIAStrProp(pTxt, 30005)
+            DllCall(SkVtbl(pTxt, 2), "ptr", pTxt, "int")
+        }
+        if (fileN = 0 && !(InStr(st, "正在") || InStr(st, "处理") || InStr(st, "计算") || InStr(st, "加载") || InStr(st, "读取"))) {
+            pArr := 0
+            if (DllCall(SkVtbl(pDui, 6), "ptr", pDui, "int", 4, "ptr", pCond, "ptr*", &pArr, "int") = 0 && pArr) {
+                len := 0
+                DllCall(SkVtbl(pArr, 3), "ptr", pArr, "int*", &len, "int")
+                Loop len {
+                    pT := 0
+                    DllCall(SkVtbl(pArr, 4), "ptr", pArr, "int", A_Index - 1, "ptr*", &pT, "int")
+                    if (!pT)
+                        continue
+                    nm := SkUIAStrProp(pT, 30005)
+                    DllCall(SkVtbl(pT, 2), "ptr", pT, "int")
+                    if (nm != "" && (InStr(nm, "正在") || InStr(nm, "处理") || InStr(nm, "计算") || InStr(nm, "加载") || InStr(nm, "读取"))) {
+                        st := nm
+                        break
+                    }
+                }
+                DllCall(SkVtbl(pArr, 2), "ptr", pArr, "int")
+            }
+        }
+    }
+    DllCall(SkVtbl(pDui, 2), "ptr", pDui, "int")
+    return st
+}
+
+ScExChromePut(hwnd, items) {
+    global g_exChrome, g_exLstHwnd, g_exDuiHwnd
+    if (!hwnd || items.Length = 0)
+        return
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id" hwnd)
+    catch
+        return
+    lst := g_exLstHwnd
+    ; g_exLstHwnd 必须属于本窗口（可能是别的资源管理器窗口留下的）→ 用 GetAncestor(GA_ROOT) 校验
+    if (!lst || !DllCall("IsWindow", "ptr", lst, "int") || DllCall("GetAncestor", "ptr", lst, "uint", 2, "ptr") != hwnd) {
+        stab := DllCall("FindWindowExW", "ptr", hwnd, "ptr", 0, "wstr", "ShellTabWindowClass", "ptr", 0, "ptr")
+        dui := stab ? DllCall("FindWindowExW", "ptr", stab, "ptr", 0, "wstr", "DUIViewWndClassName", "ptr", 0, "ptr") : 0
+        lst := dui ? DllCall("FindWindowExW", "ptr", dui, "ptr", 0, "wstr", "DirectUIHWND", "ptr", 0, "ptr") : 0
+        g_exLstHwnd := lst, g_exDuiHwnd := dui
+    }
+    if (!lst)
+        return
+    lr := Buffer(16, 0)
+    if (!DllCall("GetWindowRect", "ptr", lst, "ptr", lr, "int"))
+        return
+    ll := NumGet(lr, 0, "int"), lt := NumGet(lr, 4, "int"), rr := NumGet(lr, 8, "int"), lb := NumGet(lr, 12, "int")
+    rec := {hwnd: hwnd, x: wx, y: wy, w: ww, h: wh, ll: ll, lt: lt, lr: rr, lb: lb, items: []}
+    ; DirectUIHWND 覆盖功能区以下整块（地址栏 + 导航树 + 文件列表 + 状态栏），不能按矩形区域区分，
+    ; 按控件类型区分：文件列表里的文件行是 ListItem(50007)/DataItem(50029)（每次导航都变，由导航探测提供），
+    ; 其余（标题栏/功能区/地址栏/导航树 TreeItem/状态栏）都是外壳项，导航时位置不变 → 进缓存
+    for it in items {
+        if (it.ct = 50007 || it.ct = 50029)
+            continue
+        rec.items.Push({ct: it.ct, l: it.l, t: it.t, r: it.r, b: it.b, nm: (it.HasProp("nm") ? it.nm : "")})
+    }
+    g_exChrome := rec
+}
+
+; 进文件夹后的自动高亮混合项：外壳缓存 + 本次导航探测到的文件列表项。
+; 缓存不匹配（窗口/列表区域变了、没有探测结果、不是从文件列表进的）→ 返回 [] 走完整 ScCollect。
+ScExHybridItems(hwnd) {
+    global g_exChrome, g_exProbeItems, g_exProbeItemsHwnd, g_exProbeViewL, g_exProbeViewT, g_exProbeViewR, g_exProbeViewB, g_exNavAllowHybrid
+    if (!g_exNavAllowHybrid || !g_exChrome)
+        return []
+    if (g_exProbeItemsHwnd != hwnd)
+        return []
+    g_exProbeItemsHwnd := 0          ; 探测结果只用一次
+    rec := g_exChrome
+    if (rec.hwnd != hwnd)
+        return []
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id" hwnd)
+    catch
+        return []
+    if (wx != rec.x || wy != rec.y || ww != rec.w || wh != rec.h)
+        return []
+    ; 列表区域位置也不能变（导航栏展开/折叠、功能区收起都会改变它）
+    if (g_exProbeViewL != rec.ll || g_exProbeViewT != rec.lt || g_exProbeViewR != rec.lr || g_exProbeViewB != rec.lb)
+        return []
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    items := []
+    for it in rec.items {
+        if (it.r <= vx || it.b <= vy || it.l >= vx + vw || it.t >= vy + vh)
+            continue
+        if (it.r <= wx || it.b <= wy || it.l >= wx + ww || it.t >= wy + wh)
+            continue
+        items.Push({elem: 0, ct: it.ct, l: it.l, t: it.t, r: it.r, b: it.b
+            , cx: (it.l + it.r) // 2, cy: (it.t + it.b) // 2, label: "", nm: it.nm, win: 0, tb: 0, thumb: 0, px: 0, mc: 1})
+    }
+    nChrome := items.Length
+    if (nChrome = 0)
+        return []
+    for it in g_exProbeItems {
+        ; 只要可视区内的行（探测只实例化可见行，偶尔会带出视口外的缓存行）
+        if (it.t >= g_exProbeViewB - 2 || it.b <= g_exProbeViewT)
+            continue
+        if (it.r <= vx || it.b <= vy || it.l >= vx + vw || it.t >= vy + vh)
+            continue
+        items.Push({elem: 0, ct: it.ct, l: it.l, t: it.t, r: it.r, b: it.b
+            , cx: (it.l + it.r) // 2, cy: (it.t + it.b) // 2, label: "", nm: it.nm, win: 0, tb: 0, thumb: 0, px: 0, mc: 1})
+    }
+    ; 同中心点去重（与 ScCollect 一致）
+    dedup := []
+    for it in items {
+        dup := false
+        for ex in dedup {
+            if (Abs(it.cx - ex.cx) <= 4 && Abs(it.cy - ex.cy) <= 4) {
+                dup := true
+                break
+            }
+        }
+        if (!dup)
+            dedup.Push(it)
+    }
+    ScSortItems(dedup)
+    return dedup
+}
+
+ScExNavStart(hwnd, allowHybrid := false, baseTitle := "") {
+    global g_exNavHwnd, g_exNavBase, g_exNavBaseTitle, g_exNavLast, g_exNavStable, g_exNavPhase, g_exNavT0, g_exNavNavAt
+    global g_exLstHwnd, g_exDuiHwnd, g_exNavTp, g_exNavAllowHybrid, g_exProbeItemsHwnd
+    ScExNavEndTp()
+    g_exNavAllowHybrid := allowHybrid
+    g_exProbeItemsHwnd := 0
+    g_exNavHwnd := hwnd
+    g_exLstHwnd := 0, g_exDuiHwnd := 0       ; 重新解析内容区子窗口
+    tbuf := Buffer(512, 0)
+    DllCall("GetWindowTextW", "ptr", hwnd, "ptr", tbuf, "int", 255)
+    curTitle := StrGet(tbuf)
+    ; 基线 = 点击前的标题（ScPick 传入）；没传就现取。基线只要标题（GetWindowText ~0.05ms；不做 UIA 探测，省掉冷启动 ~150ms）
+    g_exNavBaseTitle := (baseTitle != "") ? baseTitle : curTitle
+    g_exNavBase := ""
+    g_exNavLast := ""
+    g_exNavStable := 0
+    g_exNavPhase := 1
+    g_exNavT0 := A_TickCount
+    g_exNavNavAt := 0
+    ; 点击返回时标题已经是新文件夹（树节点单击的 Invoke 在返回前就导航完了）：直接进阶段 2，
+    ; navAt 往前挪 30ms（等 Explorer 填列表的推迟量），下个 tick 就能探测
+    if (baseTitle != "" && curTitle != baseTitle) {
+        g_exNavPhase := 2
+        g_exNavNavAt := g_exNavT0 - 30
+        try FileAppend(A_TickCount " navtitle-early base=" baseTitle " cur=" curTitle "`n", A_Temp "\sc_nav.log", "UTF-8")
+    }
+    ; 监听期间把系统定时器精度提到 1ms（否则 SetTimer/Sleep 被量化到 ~15.6ms 一档，快文件夹也白等）
+    DllCall("winmm\timeBeginPeriod", "uint", 1)
+    g_exNavTp := 1
+    try FileAppend(A_TickCount " navstart hwnd=" hwnd "`n", A_Temp "\sc_nav.log", "UTF-8")
+    SetTimer(ScExNavTick, 10)
+}
+
+ScExNavEndTp() {
+    global g_exNavTp
+    if (g_exNavTp) {
+        g_exNavTp := 0
+        try DllCall("winmm\timeEndPeriod", "uint", 1)
+    }
+}
+
+ScExNavTick() {
+    global g_exNavHwnd, g_exNavBase, g_exNavBaseTitle, g_exNavLast, g_exNavStable, g_exNavPhase, g_exNavT0, g_exNavNavAt
+    global g_scActive, g_exProbeStatus, g_exProbeFileN, g_exProbeMaxB, g_exProbeRowH, g_exProbeViewB
+    hwnd := g_exNavHwnd
+    if (!hwnd || !DllCall("IsWindow", "ptr", hwnd, "int")) {
+        SetTimer(ScExNavTick, 0)
+        ScExNavEndTp()
+        return
+    }
+    ; 前台已不是这个资源管理器窗口（打开了新窗口/程序，或用户切走）或已有别的提示层 → 停止
+    if (DllCall("GetForegroundWindow", "ptr") != hwnd || g_scActive) {
+        SetTimer(ScExNavTick, 0)
+        ScExNavEndTp()
+        try FileAppend(A_TickCount " navstop phase=" g_exNavPhase " fg=" DllCall("GetForegroundWindow", "ptr") " active=" g_scActive "`n", A_Temp "\sc_nav.log", "UTF-8")
+        return
+    }
+    now := A_TickCount
+    if (g_exNavPhase = 1) {
+        if (now - g_exNavT0 > 5000) {
+            SetTimer(ScExNavTick, 0)
+            ScExNavEndTp()
+            try FileAppend(A_TickCount " navtimeout-phase1`n", A_Temp "\sc_nav.log", "UTF-8")
+            return
+        }
+        ; 阶段1 只比窗口标题（GetWindowText ~0.05ms，不跑 UIA）：标题变了 = 已导航到新文件夹。
+        ; 此时先不探测，等 ~30ms 让 Explorer 把新文件夹的列表填出来（刚切过去 UI 线程正忙：
+        ; 立刻跑 UIA 探测会被拖到 80~130ms，还容易只拿到空列表），下个 tick 再探测。
+        if (now - g_exNavT0 < 600) {
+            tbuf := Buffer(512, 0)
+            DllCall("GetWindowTextW", "ptr", hwnd, "ptr", tbuf, "int", 255)
+            if (StrGet(tbuf) = g_exNavBaseTitle)
+                return
+            g_exNavPhase := 2
+            g_exNavNavAt := now
+            g_exNavLast := ""
+            g_exNavStable := 0
+            try FileAppend(A_TickCount " navtitle dt=" (now - g_exNavT0) "`n", A_Temp "\sc_nav.log", "UTF-8")
+            return
+        }
+    } else {
+        if (now - g_exNavT0 > 15000) {
+            SetTimer(ScExNavTick, 0)
+            ScExNavEndTp()
+            try FileAppend(A_TickCount " navtimeout-phase2 dt=" (now - g_exNavNavAt) "`n", A_Temp "\sc_nav.log", "UTF-8")
+            ScExNavAutoHl(hwnd)
+            return
+        }
+        if (now - g_exNavNavAt < 30)       ; 标题刚变：稍等 Explorer 填充新列表
+            return
+    }
+    sig := ScExProbe(hwnd)
+    status := g_exProbeStatus
+    fileN := g_exProbeFileN
+    if (g_exNavPhase = 1) {
+        ; 600ms 后标题还没变（极少见：同名文件夹间导航等）：退回完整探测，首次结果当基线，内容变了才算导航
+        if (g_exNavBase = "")
+            g_exNavBase := sig
+        if (sig = g_exNavBase)
+            return
+        g_exNavPhase := 2
+        g_exNavNavAt := now
+        g_exNavLast := sig
+        g_exNavStable := 0
+        try FileAppend(A_TickCount " navdetect dt=" (now - g_exNavT0) " fileN=" fileN " status=" status "`n", A_Temp "\sc_nav.log", "UTF-8")
+        return
+    }
+    ; 状态栏已给出项目数（如「0 个项目」「300 个项目」）= 枚举完成；空文件夹靠它放行
+    loadedStatus := (status != "" && (InStr(status, "项目") || InStr(status, "选中") || InStr(status, "已选择") || InStr(status, "item")))
+    ; 状态栏给出期望项目数（如「3 个项目」）时，列表里必须已经出现项（fileN>0）才算加载完：
+    ; 实测进入文件夹 ~60ms 时标题/状态栏已是新值（「3 个项目」）但 UIA 列表还是空的，列表晚 ~40ms 才填充
+    expN := -1
+    if (loadedStatus && RegExMatch(status, "([\d,]+)\s*个项目", &sm))
+        expN := StrReplace(sm[1], ",", "") + 0
+    listReady := (fileN > 0) || (expN = 0) || (now - g_exNavNavAt >= 1500)
+    if (sig = g_exNavLast)
+        g_exNavStable += 1
+    else {
+        g_exNavStable := 0
+        g_exNavLast := sig
+    }
+    ; 一次探测就确认加载完（不用再等下一轮确认）：
+    ;   · 列表里已实例化的项数 = 状态栏给出的项目总数（小文件夹一次到位）；
+    ;   · 或列表可视区已被项铺满（大文件夹只实例化可见的几十行，铺满即标签要用的行都在了；Explorer 按序增量插入，已显示的行不会挪）
+    viewportFull := (fileN > 0 && g_exProbeRowH > 0 && g_exProbeViewB > 0 && g_exProbeMaxB >= g_exProbeViewB - g_exProbeRowH - 4)
+    allShown := (fileN > 0 && (expN = fileN || viewportFull))
+    ; 状态栏显示「正在处理…」等 = 还在加载：不算稳定，继续等。
+    ; 但列表可视区已铺满（大文件夹只实例化可见行）时不受它阻塞：标签要用的行都已显示
+    if (!allShown && (InStr(status, "正在") || InStr(status, "处理") || InStr(status, "计算") || InStr(status, "加载") || InStr(status, "读取"))) {
+        g_exNavStable := 0
+        g_exNavLast := ""
+        try FileAppend(A_TickCount " navloading status=" status "`n", A_Temp "\sc_nav.log", "UTF-8")
+        return
+    }
+    needStable := loadedStatus ? 1 : 2
+    if (allShown || (g_exNavStable >= needStable && now - g_exNavNavAt >= 30 && listReady)) {
+        SetTimer(ScExNavTick, 0)
+        g_exNavHwnd := 0
+        ScExNavEndTp()
+        try FileAppend(A_TickCount " navdone dt=" (now - g_exNavNavAt) " all=" (allShown ? 1 : 0) " fileN=" fileN " status=" status "`n", A_Temp "\sc_nav.log", "UTF-8")
+        ScExNavAutoHl(hwnd)
+    }
+}
+
+ScExNavAutoHl(hwnd) {
+    global g_scAutoHlSeen, g_scAutoHlActive, g_scActive
+    if (!hwnd || !DllCall("IsWindow", "ptr", hwnd, "int"))
+        return
+    if (DllCall("GetForegroundWindow", "ptr") != hwnd || g_scActive)
+        return
+    g_scAutoHlSeen[hwnd] := A_TickCount
+    g_scAutoHlActive := true
+    try FileAppend(A_TickCount " navautohl hwnd=" hwnd "`n", A_Temp "\sc_nav.log", "UTF-8")
+    RunAsync(() => ScStart(hwnd, true))
+}
+
+; 触发元素：优先 UIA 动作，都不行就点中心；rightClick=true（提示层显示中按住左Win+字母）→ 右键点元素中心
+ScInvokeElem(it, rightClick := false) {
+    global g_scHiddenTray, g_scHiddenThumb
+    ; ★ 自绘托盘菜单的项（gm = 命令名）：直接执行命令，不模拟鼠标点击
+    if (it.HasProp("gm") && it.gm) {
+        WmMenuPick(it.gm)
+        return true
+    }
+    ; it.ix/iy 是实际点击点（资源管理器详细信息文件行落在文件名文字上，不是整行中心）
+    cx := it.HasProp("ix") ? it.ix : it.cx
+    cy := it.HasProp("iy") ? it.iy : it.cy
+    if (rightClick) {
+        ScClickAt(cx, cy, !(it.HasProp("tb") && it.tb), true)
+        return true
+    }
+    ; ★ 资源管理器窗口 / 桌面（explorer.exe）里的文件（夹）项：
+    ;   这类项单击只是选中，要双击才会打开 → 输入字母后直接双击点击点打开文件
+    ;   （其它场景仍是单击元素；左侧导航树 TreeItem、工具栏按钮、地址栏等不受影响）
+    if ScIsExplorerFileItem(it) {
+        ScClickAt(cx, cy, !(it.HasProp("tb") && it.tb), false, true)
+        return true
+    }
+    ; ★ 任务栏项（开始菜单快照模式）：任务栏被我们 ShowWindow(SW_HIDE) 藏着，
+    ;   对隐藏的 Shell_TrayWnd 子控件调 UIA Invoke 会卡死在跨进程 COM 调用里
+    ;   （实测点 cmd.exe 图标后 ScPick 永远回不来，ScRestoreStart 不执行 → 任务栏一直隐藏、
+    ;   长按左Win 不弹菜单）。先还原任务栏/缩略图浮窗，再走鼠标点击（不碰 UIA）。
+    if (it.HasProp("tb") && it.tb && !(it.HasProp("thumb") && it.thumb)) {
+        if (g_scHiddenTray || g_scHiddenThumb)
+            ScRestoreTray()
+        ScClickAt(cx, cy, false, false)
+        return true
+    }
+    ; 其它可见窗口的标签：点了就切到那个窗口
+    if (it.win) {
+        ScActivateWindow(it.win)
+        return true
+    }
+    ; 像素检测出来的可点区域（无 UIA 元素）：直接点框中心
+    if (it.HasProp("px") && it.px) {
+        ScClickAt(cx, cy, false)
+        return true
+    }
+    ; 缓存的 UIA 元素（只有几何信息、没有元素指针）：鼠标点中心
+    if (it.HasProp("mc") && it.mc) {
+        ScClickAt(cx, cy, !it.tb)
+        return true
+    }
+    ; 缩略图项：还原浮窗后等它重画（~0.5s），直接鼠标点字母所在的缩略图位置
+    ; （浮窗和开始菜单一样在 band 6，画提示层时先 SW_HIDE 藏起来、靠快照显示字母）
+    if (it.thumb) {
+        global g_scHiddenThumb, g_scHiddenStart, g_scNeedsStartUnhide
+        h := g_scHiddenThumb
+        if (h) {
+            g_scHiddenThumb := 0
+        } else if (g_scHiddenStart) {
+            cls := Buffer(128, 0)
+            if (DllCall("GetClassNameW", "ptr", g_scHiddenStart, "ptr", cls, "int", 64)
+                && StrGet(cls, "UTF-16") = "TaskListThumbnailWnd") {
+                h := g_scHiddenStart
+                g_scHiddenStart := 0
+            }
+        }
+        if (h && DllCall("IsWindow", "ptr", h, "int")) {
+            ; 光标先移到缩略图上（保持悬停），浮窗才会重画并保持打开，再直接点字母所在位置
+            DllCall("SetCursorPos", "int", it.cx, "int", it.cy)
+            DllCall("ShowWindow", "ptr", h, "int", 5)
+            Sleep 500
+        }
+        ScClickAt(it.cx, it.cy, false)
+        ; 缩略图点击已经切到目标窗口，清掉「开始菜单 CoreWindow 留着 SW_HIDE」的标记，
+        ; 否则随后 ScExplorerAutoHl → ScStart(hwnd) 里的 ScUnhidePendingStart() 会把开始菜单翻出来盖住它
+        g_scNeedsStartUnhide := 0
+        return true
+    }
+    pElem := it.elem
+    if !pElem
+        return false
+    ; ★ 文本输入框（Edit）不能走 UIA Invoke / SetFocus：
+    ;   Chromium/Electron 的 Edit 也暴露 Invoke，但 Invoke 是无障碍聚焦，
+    ;   Chromium 不会把正确的插入符位置报给输入法 → 候选窗停在旧位置
+    ;   （实测 WorkBuddy 输入框：候选窗跑到左上角，而鼠标点击就正常）。
+    ;   所以 Edit 一律走鼠标点击。
+    if (it.ct = 50004) {
+        ScClickAt(cx, cy, !it.tb)
+        return true
+    }
+    ; ★ 树节点（TreeItem）不能走 UIA：资源管理器左侧导航树的 SelectionItem.Select
+    ;   只会把节点选中（IsSelected 变 1），不会导航到该文件夹（2026-12-30 实测）；
+    ;   鼠标点击节点中心才会切换右侧内容。所以 TreeItem 一律走点击。
+    if (it.ct = 50024) {
+        ScClickAt(cx, cy, !it.tb)
+        return true
+    }
+    ; ★ 文本输入框（Chromium/Electron 的 contenteditable 有时报 Button 50000、有时报 Edit 50004）：
+    ;   只要支持 ValuePattern(10002) 就是可编辑文本框，一律走鼠标点击；
+    ;   若走 UIA Invoke/SetFocus，Chromium 不会把插入符位置报给输入法 → 候选框停在页面旧位置
+    pVal := 0
+    if (DllCall(SkVtbl(pElem, 16), "ptr", pElem, "int", 10002, "ptr*", &pVal, "int") = 0 && pVal) {
+        DllCall(SkVtbl(pVal, 2), "ptr", pVal, "int")
+        ScClickAt(cx, cy, !it.tb)
+        return true
+    }
+    ; 10000 Invoke / 10010 SelectionItem / 10015 Toggle / 10005 ExpandCollapse
+    for patId in [10000, 10010, 10015, 10005] {
+        pPat := 0
+        hr := DllCall(SkVtbl(pElem, 16), "ptr", pElem, "int", patId, "ptr*", &pPat, "int")
+        if (hr = 0 && pPat) {
+            hr2 := DllCall(SkVtbl(pPat, 3), "ptr", pPat, "int")
+            DllCall(SkVtbl(pPat, 2), "ptr", pPat, "int")
+            if (hr2 = 0)
+                return true
+        }
+    }
+    ScClickAt(cx, cy, !it.tb)
+    return true
+}
+
+; 前台窗口在屏幕上的「可见矩形」列表（[l,t,r,b]...）：扣掉 z 序在它上面的可见窗口
+; （置顶的 WorkBuddy/挂件、任务栏等）。用途：被上层窗口盖住的部分不该出标签
+; （UIA 也会报被盖住的元素）。
+; 当前窗口之上的同进程弹出窗口（菜单/下拉框等小窗口，如 xiadan 的 DuiMenuWnd）
+; 返回 [[hwnd, l, t, r, b], ...]：EnumWindows 按 z 序从上到下，排在 hwnd 之前的就是盖在它上面的
+ScPopupWindows(hwnd) {
+    global g_scEnumAll
+    g_scEnumAll := []
+    cb := CallbackCreate(ScEnumProc, "F", 2)
+    DllCall("EnumWindows", "ptr", cb, "ptr", 0)
+    CallbackFree(cb)
+    myPid := DllCall("GetCurrentProcessId", "uint")
+    apid := 0
+    DllCall("GetWindowThreadProcessId", "ptr", hwnd, "uint*", &apid)
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    out := []
+    for w in g_scEnumAll {
+        h := w[1], l := w[2], t := w[3], r := w[4], b := w[5]
+        if (h = hwnd)
+            break
+        if (r <= l || b <= t)
+            continue
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "ptr", h, "uint*", &pid)
+        if (pid != apid || pid = myPid)
+            continue
+        if !DllCall("IsWindowVisible", "ptr", h, "int")
+            continue
+        if DllCall("IsIconic", "ptr", h, "int")
+            continue
+        if (r <= vx || l >= vx + vw || b <= vy || t >= vy + vh)
+            continue
+        if (r - l > 600 || b - t > 800)       ; 只要菜单/下拉这种小窗，大浮窗不算
+            continue
+        out.Push([h, l, t, r, b])
+    }
+    return out
+}
+
+; 自绘标题栏对话框的关闭按钮：隐藏的 Button 子窗，位于窗口右上角标题栏区域（16~48px）
+; （用 FindWindowExW 直接遍历 Button 类子窗，不走 EnumChildWindows 回调，避免回调线程上的堆问题）
+ScHiddenTitleButtons(hwnd, parts) {
+    out := []
+    wx := 0, wy := 0, ww := 0, wh := 0
+    try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+    catch
+        return out
+    if (ww < 100 || wh < 100)
+        return out
+    c := 0
+    loop {
+        c := DllCall("FindWindowExW", "ptr", hwnd, "ptr", c, "wstr", "Button", "ptr", 0, "ptr")
+        if !c
+            break
+        if DllCall("IsWindowVisible", "ptr", c, "int")
+            continue
+        rc := Buffer(16, 0)
+        if !DllCall("GetWindowRect", "ptr", c, "ptr", rc, "int")
+            continue
+        l := NumGet(rc, 0, "int"), t := NumGet(rc, 4, "int"), r := NumGet(rc, 8, "int"), b := NumGet(rc, 12, "int")
+        w := r - l, h := b - t
+        if (w < 16 || w > 48 || h < 16 || h > 48)
+            continue
+        if (l < wx + ww - 70 || r > wx + ww + 4 || t < wy - 2 || b > wy + 64)
+            continue
+        cx := (l + r) // 2, cy := (t + b) // 2
+        if (parts.Length > 0 && !ScPointInParts(cx, cy, parts))
+            continue
+        out.Push({elem: 0, ct: 0, l: l, t: t, r: r, b: b, cx: cx, cy: cy, label: "", nm: "", win: 0, tb: 0, thumb: 0, px: 1, mc: 0})
+    }
+    return out
+}
+
+ScVisiblePartsOfActive(hwnd) {
+    global g_scEnumAll
+    g_scEnumAll := []
+    cb := CallbackCreate(ScEnumProc, "F", 2)
+    DllCall("EnumWindows", "ptr", cb, "ptr", 0)
+    CallbackFree(cb)
+    myPid := DllCall("GetCurrentProcessId", "uint")
+    rc := 0
+    above := []
+    for w in g_scEnumAll {
+        h := w[1], l := w[2], t := w[3], r := w[4], b := w[5]
+        if (h = hwnd) {
+            rc := [l, t, r, b]
+            break
+        }
+        if (r <= l || b <= t)
+            continue
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "ptr", h, "uint*", &pid)
+        if (pid = myPid)
+            continue
+        if !DllCall("IsWindowVisible", "ptr", h, "int")
+            continue
+        if DllCall("IsIconic", "ptr", h, "int")
+            continue
+        clsBuf := Buffer(256, 0)
+        DllCall("GetClassNameW", "ptr", h, "ptr", clsBuf, "int", 255)
+        cname := StrGet(clsBuf)
+        if (cname = "Progman" || cname = "WorkerW" || cname = "Static")
+            continue
+        exs := DllCall("GetWindowLongPtrW", "ptr", h, "int", -20, "ptr")
+        if (exs & 0x20)               ; WS_EX_TRANSPARENT 点击穿透的透明覆盖层（如天狼50 的 TLBrowser，和主窗同 rect）不遮挡
+            continue
+        above.Push([l, t, r, b])
+    }
+    parts := []
+    if !rc
+        return parts
+    parts := [rc]
+    for oc in above {
+        nxt := []
+        for p in parts {
+            subs := ScRectSubtract(p, oc)
+            for q in subs
+                nxt.Push(q)
+        }
+        parts := nxt
+        if (parts.Length = 0)
+            break
+    }
+    return parts
+}
+
+; 点 (cx,cy) 是否落在可见矩形列表里
+ScPointInParts(cx, cy, parts) {
+    for p in parts {
+        if (cx >= p[1] && cx <= p[3] && cy >= p[2] && cy <= p[4])
+            return true
+    }
+    return false
+}
+
+; 切到指定窗口（Shortcat 点其它窗口的标签时用）
+ScActivateWindow(hwnd) {
+    if !DllCall("IsWindow", "ptr", hwnd, "int")
+        return false
+    try WinActivate("ahk_id " hwnd)
+    Sleep 40
+    if (WinExist("A") = hwnd)
+        return true
+    ; 退路：按一下 Alt 解除前台锁，再 SetForegroundWindow
+    DllCall("keybd_event", "uchar", 0x12, "uchar", 0, "uint", 0, "ptr", 0)
+    DllCall("keybd_event", "uchar", 0x12, "uchar", 0, "uint", 2, "ptr", 0)
+    DllCall("SetForegroundWindow", "ptr", hwnd)
+    Sleep 40
+    return (WinExist("A") = hwnd)
+}
+
+; 光标挪到 (cx,cy) 点一下，并停在点击位置（鼠标不自己跳回原处）；rightBtn=true 右键
+; dblClick=true（仅左键）：双击（资源管理器文件项打开文件用）
+ScClickAt(cx, cy, restoreStart := true, rightBtn := false, dblClick := false) {
+    ; 开始菜单模式退路点击：先把藏起来的菜单/任务栏窗口还原，等它画出来再点
+    ; （点任务栏项只还原任务栏，不把开始菜单也翻出来）
+    global g_scHiddenStart, g_scHiddenTray, g_scHiddenThumb
+    global g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated
+    rh := 0
+    if (restoreStart && (g_scHiddenStart || g_scHiddenTray || g_scHiddenThumb)) {
+        rh := ScRestoreStart()
+        Sleep 120
+    } else if (g_scHiddenTray || g_scHiddenThumb) {
+        ScRestoreTray()
+        Sleep 120
+    }
+    DllCall("SetCursorPos", "int", cx, "int", cy)
+    ; 双击打开（资源管理器文件/文件夹）：压缩按下-抬起间隔（原来 30+25+25+25+25+30=160ms，太慢），
+    ; 两次点击间隔 16ms 仍远小于系统双击判定时间（默认 500ms），Explorer 正常识别为双击
+    if (dblClick && !rightBtn && !rh) {
+        ; 临时把系统定时器精度提到 1ms：不然 Sleep(8) 会被量化成 ~15.6ms 一档，省不下来
+        DllCall("winmm\timeBeginPeriod", "uint", 1)
+        Sleep 8
+        DllCall("mouse_event", "uint", 0x0002, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTDOWN
+        Sleep 6
+        DllCall("mouse_event", "uint", 0x0004, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTUP
+        Sleep 10
+        DllCall("mouse_event", "uint", 0x0002, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTDOWN
+        Sleep 6
+        DllCall("mouse_event", "uint", 0x0004, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTUP
+        Sleep 4
+        DllCall("winmm\timeEndPeriod", "uint", 1)
+        return
+    }
+    Sleep 30
+    if (rightBtn) {
+        ; ★ 按住 Ctrl 输入字母触发的右键点击：Ctrl 物理还按着 → 系统收到 Ctrl+右键，
+        ;   Win11 资源管理器会把它当成「文件夹空白处右键」弹背景菜单（不是该文件/文件夹的菜单）。
+        ;   点击前先把按着的 Ctrl 从系统层面松开，点完再按回去（用户仍按着 Ctrl）。
+        lc := GetKeyState("LCtrl", "P"), rc := GetKeyState("RCtrl", "P")
+        if (lc) {
+            g_injCtrlUpTick := A_TickCount      ; 让脚本自己的 $~*LCtrl Up 热键忽略这次注入（不判轻敲）
+            SendInput "{Blind}{LCtrl up}"
+        }
+        if (rc)
+            SendInput "{Blind}{RCtrl up}"
+        if (lc || rc)
+            Sleep 10
+        DllCall("mouse_event", "uint", 0x0008, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; RIGHTDOWN
+        Sleep 30
+        DllCall("mouse_event", "uint", 0x0010, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; RIGHTUP
+        if (lc) {
+            SendInput "{Blind}{LCtrl down}"
+            ; 注入的 down 会触发 $~*LCtrl 热键把状态重置成「新按下、未用过」→ 等它跑完再标记成「按住过」，
+            ; 否则用户松开 Ctrl 时会被判成「轻敲 Ctrl」补发 Esc，把刚弹出的右键菜单关掉
+            Sleep 30
+            g_ctrlHeld := true
+            g_ctrlRepeated := true
+        }
+        if (rc)
+            SendInput "{Blind}{RCtrl down}"
+    } else {
+        DllCall("mouse_event", "uint", 0x0002, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTDOWN
+        Sleep 25
+        DllCall("mouse_event", "uint", 0x0004, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTUP
+        if (dblClick) {
+            Sleep 25
+            DllCall("mouse_event", "uint", 0x0002, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTDOWN
+            Sleep 25
+            DllCall("mouse_event", "uint", 0x0004, "int", 0, "int", 0, "uint", 0, "ptr", 0)   ; LEFTUP
+        }
+    }
+    Sleep 30
+}
+
+; ---------------- 覆盖层（分层窗口 + GDI 画标签） ----------------
+
+; 在覆盖层底图（屏幕快照 DIB，ppv 指向 BGRA 像素）的 [x0,x1]×[y0,y1] 区域里找最右侧亮像素（文字墨迹）的 x 坐标；
+; 开始菜单应用列表用它把标签紧跟在文字后面（按字体估算的宽度比实际菜单字体小，长名字会被盖掉一截）。
+; 找不到返回 -1。
+ScSnapInkRight(ppv, vw, vh, vx, vy, x0, y0, x1, y1) {
+    x0 := Max(x0, vx), y0 := Max(y0, vy)
+    x1 := Min(x1, vx + vw - 1), y1 := Min(y1, vy + vh - 1)
+    if (x1 < x0 || y1 < y0)
+        return -1
+    best := -1
+    rowBytes := vw * 4
+    yy := y0
+    while (yy <= y1) {
+        base := ppv + (yy - vy) * rowBytes
+        xx := x1
+        while (xx >= x0) {
+            p := base + (xx - vx) * 4
+            b := NumGet(p, 0, "uchar"), g := NumGet(p, 1, "uchar"), r := NumGet(p, 2, "uchar")
+            if (r > 120 || g > 120 || b > 120) {
+                if (xx > best)
+                    best := xx
+                break
+            }
+            xx -= 1
+        }
+        yy += 1
+    }
+    return best
+}
+
+; 开始菜单弹出有淡入动画（本机实测 0.7s 时菜单面板还是半透明的，透出后面窗口的文字）。
+; 动画没结束就 BitBlt 快照 → 截到的菜单是半透明的，随后真菜单被藏掉，用户看到的就是「半透明菜单」。
+; 抓图前反复抓面板内一条横带（宽 r-l、高 3px）逐字节比对：动画期间整条带都在变，
+; 连续 3 次（间隔 ~35ms）完全相同 = 淡入动画结束；最多等 2000ms。
+; ★ 不能用屏幕 DC 的 GetPixel 逐点采样：每次 GetPixel 要跨 DWM 往返 ~20-30ms，25 个点一轮 0.7s，
+;   两轮相等要 1.5s 以上，直接把 2s 超时耗光（实测等了 2s 才截图，覆盖层出现拖到 2.65s）。
+ScWaitMenuPanelStable(l, t, r, b, maxMs := 2000) {
+    cw := r - l, ch := 3
+    if (cw < 40 || b - t < 40)
+        return
+    yy := t + (b - t) * 2 // 3
+    if (yy + ch > b)
+        yy := b - ch
+    hdcScreen := DllCall("GetDC", "ptr", 0, "ptr")
+    if !hdcScreen
+        return
+    hdcMem := DllCall("CreateCompatibleDC", "ptr", hdcScreen, "ptr")
+    bmi := Buffer(40, 0)
+    NumPut("uint", 40, bmi, 0)
+    NumPut("int", cw, bmi, 4)
+    NumPut("int", -ch, bmi, 8)
+    NumPut("ushort", 1, bmi, 12)
+    NumPut("ushort", 32, bmi, 14)
+    NumPut("uint", 0, bmi, 16)
+    ppv := 0
+    hbm := DllCall("CreateDIBSection", "ptr", hdcScreen, "ptr", bmi, "uint", 0, "ptr*", &ppv, "ptr", 0, "uint", 0, "ptr")
+    if (!hdcMem || !hbm || !ppv) {
+        if (hbm)
+            DllCall("DeleteObject", "ptr", hbm)
+        if (hdcMem)
+            DllCall("DeleteDC", "ptr", hdcMem)
+        DllCall("ReleaseDC", "ptr", 0, "ptr", hdcScreen)
+        return
+    }
+    old := DllCall("SelectObject", "ptr", hdcMem, "ptr", hbm)
+    n := cw * ch * 4
+    prev := Buffer(n, 0)
+    have := false, same := 0, t0 := A_TickCount
+    Loop {
+        DllCall("BitBlt", "ptr", hdcMem, "int", 0, "int", 0, "int", cw, "int", ch, "ptr", hdcScreen, "int", l, "int", yy, "uint", 0x40CC0020)
+        if (have && DllCall("msvcrt\memcmp", "ptr", prev, "ptr", ppv, "uptr", n, "int") = 0 && A_TickCount - t0 >= 120) {
+            same += 1
+            if (same >= 2)
+                break
+        } else
+            same := 0
+        DllCall("RtlMoveMemory", "ptr", prev, "ptr", ppv, "uptr", n)
+        have := true
+        if (A_TickCount - t0 > maxMs)
+            break
+        Sleep 35
+    }
+    DllCall("SelectObject", "ptr", hdcMem, "ptr", old)
+    DllCall("DeleteObject", "ptr", hbm)
+    DllCall("DeleteDC", "ptr", hdcMem)
+    DllCall("ReleaseDC", "ptr", 0, "ptr", hdcScreen)
+}
+
+; 开始菜单模式底图：把屏幕上的菜单面板区域抓下来，画进覆盖层的 DIB（位置 1:1）。
+; 抓「所有可点项的包围盒 + 四周 48px 边距」，基本正好盖住菜单面板（含圆角阴影）；
+; 任务栏（开始菜单弹出时也会一起升到 band 6 盖住覆盖层）也截下来。
+ScCaptureMenu(hdcMem, ppv, vw, vh, vx, vy) {
+    global g_scCapL, g_scCapT, g_scCapR, g_scCapB, g_scTrayHwnd, g_scThumbHwnd
+    if (g_scCapR > g_scCapL && g_scCapB > g_scCapT) {
+        l := g_scCapL, t := g_scCapT, r := g_scCapR, b := g_scCapB
+        tW := A_TickCount
+        ScWaitMenuPanelStable(l, t, r, b)   ; 等淡入动画结束再截图，否则快照半透明
+        m := 48
+        l := Max(vx, l - m), t := Max(vy, t - m)
+        r := Min(vx + vw, r + m), b := Min(vy + vh, b + m)
+        ScCaptureRect(hdcMem, ppv, vw, vh, vx, vy, l, t, r - l, b - t)
+        try {
+            pcx := (g_scCapL + g_scCapR) // 2, pcy := (g_scCapT + g_scCapB) // 2
+            pv := NumGet(ppv + (pcy - vy) * vw * 4 + (pcx - vx) * 4, "uint")
+            FileAppend("  capture t=" A_TickCount " waited=" (A_TickCount - tW) " center=" Format("0x{:08X}", pv) "`n", A_Temp "\sc_items.log", "UTF-8")
+        }
+    }
+    for wh in [g_scTrayHwnd, g_scThumbHwnd] {
+        if (wh && DllCall("IsWindowVisible", "ptr", wh, "int")) {
+            tr := Buffer(16, 0)
+            if DllCall("GetWindowRect", "ptr", wh, "ptr", tr, "int") {
+                l := Max(vx, NumGet(tr, 0, "int")), t := Max(vy, NumGet(tr, 4, "int"))
+                r := Min(vx + vw, NumGet(tr, 8, "int")), b := Min(vy + vh, NumGet(tr, 12, "int"))
+                if (r > l && b > t)
+                    ScCaptureRect(hdcMem, ppv, vw, vh, vx, vy, l, t, r - l, b - t)
+            }
+        }
+    }
+}
+
+; 截屏幕 (l,t,cw,ch) 一块 → 贴进覆盖层 DIB（hdcMem 已选入 DIB）→ 该块 alpha 设 255
+ScCaptureRect(hdcMem, ppv, vw, vh, vx, vy, l, t, cw, ch) {
+    hdcScreen := DllCall("GetDC", "ptr", 0, "ptr")
+    if !hdcScreen
+        return
+    hdcCap := DllCall("CreateCompatibleDC", "ptr", hdcScreen, "ptr")
+    hbmCap := DllCall("CreateCompatibleBitmap", "ptr", hdcScreen, "int", cw, "int", ch)
+    if (!hdcCap || !hbmCap) {
+        if (hbmCap)
+            DllCall("DeleteObject", "ptr", hbmCap)
+        if (hdcCap)
+            DllCall("DeleteDC", "ptr", hdcCap)
+        DllCall("ReleaseDC", "ptr", 0, "ptr", hdcScreen)
+        return
+    }
+    oldCap := DllCall("SelectObject", "ptr", hdcCap, "ptr", hbmCap)
+    ; SRCCOPY | CAPTUREBLT（0x40CC0020）
+    DllCall("BitBlt", "ptr", hdcCap, "int", 0, "int", 0, "int", cw, "int", ch, "ptr", hdcScreen, "int", l, "int", t, "uint", 0x40CC0020)
+    DllCall("ReleaseDC", "ptr", 0, "ptr", hdcScreen)
+    DllCall("BitBlt", "ptr", hdcMem, "int", l - vx, "int", t - vy, "int", cw, "int", ch, "ptr", hdcCap, "int", 0, "int", 0, "uint", 0x00CC0020)
+    DllCall("SelectObject", "ptr", hdcCap, "ptr", oldCap)
+    DllCall("DeleteObject", "ptr", hbmCap)
+    DllCall("DeleteDC", "ptr", hdcCap)
+    ; GDI BitBlt 会把 alpha 字节写成 0（分层窗口下整块透明）→ 重设 alpha=255
+    rowBytes := vw * 4
+    p := ppv + (t - vy) * rowBytes + (l - vx) * 4
+    Loop ch {
+        addr := p
+        Loop cw {
+            NumPut("uchar", 255, addr + 3)
+            addr += 4
+        }
+        p += rowBytes
+    }
+}
+
+ScShowOverlay() {
+    global g_scHwnd, g_scItems, g_scVx, g_scVy, g_scVw, g_scVh
+    global g_scHdcMem, g_scHbm, g_scOldBmp, g_scFont, g_scOldFont, g_scFontSm, g_scFontMeas
+    global g_scStartMenu, g_scTarget, g_scHiddenStart, g_scHiddenPops, g_scTrayHwnd, g_scHiddenTray
+    global g_scThumbHwnd, g_scHiddenThumb, g_scCapL, g_scCapT, g_scCapR, g_scCapB, g_scSmTries
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    g_scVx := vx, g_scVy := vy, g_scVw := vw, g_scVh := vh
+    if (vw <= 0 || vh <= 0)
+        return false
+    ; 调试：开始菜单模式把收集到的项（字母/坐标）覆盖写到 %TEMP%\sc_items.log，
+    ; 用来定位「只有任务栏图标有标签、菜单项没标签」到底是菜单项收集到 0 个，还是坐标不对
+    if (g_scStartMenu) {
+        try {
+            dbg := "t=" A_TickCount " n=" g_scItems.Length " tries=" g_scSmTries " target=" g_scTarget " cap=" g_scCapL "," g_scCapT "," g_scCapR "," g_scCapB "`n"
+            for i, it in g_scItems {
+                if (i > 60)
+                    break
+                dbg .= i " label=" (it.HasProp("label") ? it.label : "-") " l=" it.l " t=" it.t " r=" it.r " b=" it.b " cx=" it.cx " cy=" it.cy " tb=" (it.HasProp("tb") ? it.tb : 0) "`n"
+            }
+            f := FileOpen(A_Temp "\sc_items.log", "w", "UTF-8")
+            f.Write(dbg)
+            f.Close()
+        }
+    }
+    hdcScreen := DllCall("GetDC", "ptr", 0, "ptr")
+    if !hdcScreen
+        return false
+    hdcMem := DllCall("CreateCompatibleDC", "ptr", hdcScreen, "ptr")
+    bmi := Buffer(40, 0)
+    NumPut("uint", 40, bmi, 0)        ; biSize
+    NumPut("int", vw, bmi, 4)         ; biWidth
+    NumPut("int", -vh, bmi, 8)        ; biHeight（负数 = 自上而下）
+    NumPut("ushort", 1, bmi, 12)      ; biPlanes
+    NumPut("ushort", 32, bmi, 14)     ; biBitCount
+    NumPut("uint", 0, bmi, 16)        ; biCompression = BI_RGB
+    ppv := 0
+    hbm := DllCall("CreateDIBSection", "ptr", hdcScreen, "ptr", bmi, "uint", 0, "ptr*", &ppv, "ptr", 0, "uint", 0, "ptr")
+    DllCall("ReleaseDC", "ptr", 0, "ptr", hdcScreen)
+    if (!hdcMem || !hbm || !ppv) {
+        if (hbm)
+            DllCall("DeleteObject", "ptr", hbm)
+        if (hdcMem)
+            DllCall("DeleteDC", "ptr", hdcMem)
+        return false
+    }
+    oldBmp := DllCall("SelectObject", "ptr", hdcMem, "ptr", hbm)
+    DllCall("RtlZeroMemory", "ptr", ppv, "uptr", vw * vh * 4)
+    ; 开始菜单模式：把菜单画面截下来画进覆盖层当底图（真菜单窗口马上要藏起来）
+    if g_scStartMenu
+        ScCaptureMenu(hdcMem, ppv, vw, vh, vx, vy)
+    hFont := DllCall("CreateFontW", "int", -14, "int", 0, "int", 0, "int", 0, "int", 700
+        , "uint", 0, "uint", 0, "uint", 0, "uint", 1, "uint", 0, "uint", 0, "uint", 4, "uint", 0
+        , "wstr", "Segoe UI", "ptr")
+    oldFont := DllCall("SelectObject", "ptr", hdcMem, "ptr", hFont)
+    hFontSm := DllCall("CreateFontW", "int", -11, "int", 0, "int", 0, "int", 0, "int", 700
+        , "uint", 0, "uint", 0, "uint", 0, "uint", 1, "uint", 0, "uint", 0, "uint", 4, "uint", 0
+        , "wstr", "Segoe UI", "ptr")
+    DllCall("SetBkMode", "ptr", hdcMem, "int", 1)       ; TRANSPARENT
+    DllCall("SetTextColor", "ptr", hdcMem, "uint", 0)   ; 黑字
+    ; 量文件名宽度用（近似资源管理器列表字体：Segoe UI 9pt 常规）
+    hFontMeas := DllCall("CreateFontW", "int", -12, "int", 0, "int", 0, "int", 0, "int", 400
+        , "uint", 0, "uint", 0, "uint", 0, "uint", 1, "uint", 0, "uint", 0, "uint", 4, "uint", 0
+        , "wstr", "Segoe UI", "ptr")
+
+    g_scHdcMem := hdcMem, g_scHbm := hbm, g_scOldBmp := oldBmp
+    g_scFont := hFont, g_scOldFont := oldFont, g_scFontSm := hFontSm, g_scFontMeas := hFontMeas
+
+    ; 开始菜单模式：任务栏（竖排在屏幕右侧）左侧那一列给任务栏标签用
+    tbL := 0
+    if (g_scStartMenu && g_scTrayHwnd) {
+        tr := Buffer(16, 0)
+        if DllCall("GetWindowRect", "ptr", g_scTrayHwnd, "ptr", tr, "int")
+            tbL := NumGet(tr, 0, "int")
+    }
+    ; 资源管理器/桌面/任务栏（explorer.exe）：保留原来的居中方案（树节点放右侧、文件名后等专用规则）；
+    ; 开始菜单也改用默认的「元素中心再向右下偏移」方案（2026-12-31 用户要求：原来放元素左边/磁贴右上角
+    ; / 应用名后面，看起来都偏在元素左侧，改为统一中心右下偏移）
+    keepCenter := false
+    if (g_scTarget) {
+        try {
+            if (WinGetProcessName("ahk_id " g_scTarget) = "explorer.exe") {
+                ; 属性对话框等 #32770 虽然也属于 explorer.exe，但不是资源管理器主窗，
+                ; 也该走默认的「元素中心往右下偏移」；keepCenter 只给资源管理器/桌面/任务栏
+                wc := WinGetClass("ahk_id " g_scTarget)
+                if (g_scStartMenu || wc = "CabinetWClass" || wc = "Progman" || wc = "WorkerW")
+                    keepCenter := true
+            }
+        }
+    }
+    placed := []
+    dbgB := ""
+    for it in g_scItems {
+        len := StrLen(it.label)
+        bw := 14 + len * 9
+        bh := 20
+        ; 窄格（同花顺周期页签「日 周 月 季 年 1分 5分 15分…」只有 16~24px 宽）：
+        ; 按原尺寸 32px 宽的标签会互相压住 → 被挤到下一行，看着就像漏标了几个；
+        ; 改成按格宽收窄 + 小字号，标签正好落在各自格上，互不重叠
+        iw := it.r - it.l
+        rowKind := (it.HasProp("row") && it.row) ? it.row : 0
+        compact := (iw > 0 && iw < 26 && !it.win && it.HasProp("px") && it.px)
+        if (compact) {
+            bw := iw + 1
+            if (bw < 17)
+                bw := 17
+            bh := 18
+        }
+        ; ★ 默认位置：先按元素中心居中，再整体向右下偏移半个标签（横 bw//2、竖 bh//2）——
+        ;   标签左上角落在元素中心，只盖住元素右下半块，左上半块的原内容保持可见
+        ;   （之前纯居中画 32x20 标签，遇到网页 40~60px 小按钮会把文字整块盖死，看不出下面是什么）
+        ;   例外：窄格标签（同花顺周期页签）居中贴合格子；explorer.exe（资源管理器/桌面/任务栏）和开始菜单保持原居中方案
+        if (compact || keepCenter)
+            x1 := it.cx - bw // 2, y1 := it.cy - bh // 2
+        else
+            x1 := it.cx - bw // 2 + bw // 2, y1 := it.cy - bh // 2 + bh // 2
+        ; 详细信息列表整行项（资源管理器文件列表等）：标签放文件名后面（量出文件名宽度），
+        ; 不再按整行居中——整行横跨所有列，居中会落到「修改日期」等列的空地上
+        if (it.HasProp("nm") && it.nm != "" && g_scFontMeas) {
+            rcM := Buffer(16, 0)
+            DllCall("SelectObject", "ptr", g_scHdcMem, "ptr", g_scFontMeas)
+            DllCall("DrawTextW", "ptr", g_scHdcMem, "wstr", it.nm, "int", -1, "ptr", rcM, "uint", 0x400 | 0x20 | 0x800)
+            tw := NumGet(rcM, 8, "int") - NumGet(rcM, 0, "int")
+            x1 := it.l + 26 + tw + 4
+            if (x1 + bw > it.r - 2)
+                x1 := it.r - bw - 2
+            ; 详细信息列表整行横跨所有列，it.cx 落在文件名右侧的空白列里，
+            ; 右键那里弹的是文件夹空白菜单而不是这个文件的菜单 → 点击点单独落在文件名文字上
+            it.ix := it.l + 26 + tw // 2
+            it.iy := it.cy
+        }
+        ; 树节点（资源管理器左侧导航树等）：UIA 矩形只包住图标+文字（宽 28~210px），
+        ; 居中画 32px 的标签会把整段文字盖住 → 放到条目右侧，紧贴文字后面
+        if (it.ct = 50024) {
+            x1 := it.r + 4
+        }
+        ; 像素检测出的列表行（同花顺左侧股票列表等，整行可点）：标签放行首，压住行号/代码开头，
+        ; 不挡股票名和涨幅（居中会盖住涨幅数字）
+        if (it.HasProp("row") && it.row) {
+            x1 := it.l + 1
+            y1 := it.cy - bh // 2
+        }
+        ; 开始菜单（长按左Win 弹出）也走上面的默认规则：标签左上角落在元素中心（即居中后再向右下偏移半个标签），
+        ; 不再按元素类型分别贴左边/磁贴右上角/文字后面（那些规则会让标签偏在元素左侧）
+        if (x1 < vx)
+            x1 := vx
+        if (y1 < vy)
+            y1 := vy
+        if (x1 + bw > vx + vw)
+            x1 := vx + vw - bw
+        if (y1 + bh > vy + vh)
+            y1 := vy + vh - bh
+        ; 和已放的标签重叠就往下挪（最多 8 次），挪到底再夹回屏幕内（窄格标签本身已按格宽收窄，不参与挪动）
+        if !compact {
+            Loop 8 {
+                hit := false
+                for r in placed {
+                    if (x1 < r[3] && x1 + bw > r[1] && y1 < r[4] && y1 + bh > r[2]) {
+                        hit := true
+                        if (g_scStartMenu)       ; 开始菜单/任务栏：紧贴上一个标签下沿，不浪费行距
+                            y1 := r[4] + 1
+                        break
+                    }
+                }
+                if !hit
+                    break
+                if (!g_scStartMenu)
+                    y1 += bh + 2
+            }
+            if (y1 + bh > vy + vh) {
+                y1 := vy + vh - bh
+                if (g_scStartMenu) {         ; 到底了（如任务栏最下面的「显示桌面」）→ 往上找空位
+                    Loop 8 {
+                        hit := false
+                        for r in placed {
+                            if (x1 < r[3] && x1 + bw > r[1] && y1 < r[4] && y1 + bh > r[2]) {
+                                hit := true
+                                y1 := r[2] - bh - 1
+                                break
+                            }
+                        }
+                        if !hit
+                            break
+                    }
+                    if (y1 < vy)
+                        y1 := vy
+                }
+            }
+        }
+        placed.Push([x1, y1, x1 + bw, y1 + bh])
+        ; 窗口标签=蓝底；当前窗口元素=黄底
+        bg := it.win ? 0xFF5AD0FF : 0xFFD6F04A
+        DllCall("SelectObject", "ptr", g_scHdcMem, "ptr", compact ? g_scFontSm : g_scFont)
+        ScDrawBadge(ppv, vw, x1 - vx, y1 - vy, x1 - vx + bw, y1 - vy + bh, it.label, bg)
+        if (g_scStartMenu && placed.Length <= 3)
+            dbgB .= "  badge" placed.Length " " it.label " x=" x1 " y=" y1 " w=" bw "`n"
+    }
+    if (g_scStartMenu) {
+        try FileAppend(dbgB "  loopdone t=" A_TickCount " ppv=" ppv " vx=" vx " vw=" vw "`n", A_Temp "\sc_items.log", "UTF-8")
+    }
+
+    ; 开始菜单模式：真菜单窗口和任务栏都在更高的 band（ZBID_SYSTEM_TOOLS）上盖着覆盖层 → 藏起来
+    ; （窗口还在、UIA 还能点，只是不画；底图里已经有它们的画面）
+    if (g_scStartMenu) {
+        g_scHiddenStart := g_scTarget
+        DllCall("ShowWindow", "ptr", g_scTarget, "int", 0)
+        ; ★ 系统偶发会在 SW_HIDE 之后立刻又把开始菜单窗口显示出来（实测 ~1/8 概率）：真菜单在更高 band，
+        ;   重新显示后压在覆盖层上面 → 菜单快照和 aa…az 标签全被挡住，只剩任务栏标签可见（用户报的「只有任务栏
+        ;   图标有字母高亮、菜单项没有」）。这里确认它真的藏住了，没藏住就再藏（最多 ~90ms）。
+        Loop 6 {
+            if (!DllCall("IsWindowVisible", "ptr", g_scTarget, "int"))
+                break
+            Sleep 15
+            DllCall("ShowWindow", "ptr", g_scTarget, "int", 0)
+        }
+        ; 开始菜单上弹着的右键菜单（Xaml_WindowedPopupClass 小窗）不会跟着藏，会盖在覆盖层上挡标签 → 一起藏
+        g_scHiddenPops := ScHideStartPopups()
+        if (g_scTrayHwnd) {
+            g_scHiddenTray := g_scTrayHwnd
+            DllCall("ShowWindow", "ptr", g_scTrayHwnd, "int", 0)
+        }
+        if (g_scThumbHwnd && g_scThumbHwnd != g_scTarget) {
+            g_scHiddenThumb := g_scThumbHwnd
+            DllCall("ShowWindow", "ptr", g_scThumbHwnd, "int", 0)
+        }
+    }
+    ; WS_POPUP | WS_EX_LAYERED | [WS_EX_TRANSPARENT] | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+    ; 普通模式要 TRANSPARENT（点击穿透到下面的真窗口）；开始菜单模式真菜单藏着，
+    ; 不能穿透 —— 否则点到快照上的菜单项会点到后面的桌面/窗口，所以不加 TRANSPARENT（点击被覆盖层吞掉）
+    ex := 0x80000 | 0x80 | 0x8 | 0x08000000
+    if (!g_scStartMenu)
+        ex |= 0x20
+    hwnd := DllCall("CreateWindowExW", "uint", ex, "wstr", "Static", "wstr", "ScHintOverlay", "uint", 0x80000000
+        , "int", vx, "int", vy, "int", vw, "int", vh, "ptr", 0, "ptr", 0, "ptr", 0, "ptr", 0, "ptr")
+    if !hwnd {
+        ScRestoreStart()
+        ScFreeGdi()
+        return false
+    }
+    ptDst := Buffer(8, 0), sz := Buffer(8, 0), ptSrc := Buffer(8, 0), bf := Buffer(4, 0)
+    NumPut("int", vx, ptDst, 0), NumPut("int", vy, ptDst, 4)
+    NumPut("int", vw, sz, 0), NumPut("int", vh, sz, 4)
+    NumPut("uchar", 0, bf, 0), NumPut("uchar", 0, bf, 1), NumPut("uchar", 255, bf, 2), NumPut("uchar", 1, bf, 3)
+    hr := DllCall("UpdateLayeredWindow", "ptr", hwnd, "ptr", 0, "ptr", ptDst, "ptr", sz, "ptr", hdcMem, "ptr", ptSrc, "uint", 0, "ptr", bf, "uint", 2)
+    if (hr = 0) {
+        DllCall("DestroyWindow", "ptr", hwnd)
+        ScRestoreStart()
+        ScFreeGdi()
+        return false
+    }
+    DllCall("ShowWindow", "ptr", hwnd, "int", 4)       ; SW_SHOWNOACTIVATE
+    g_scHwnd := hwnd
+    if (g_scStartMenu) {
+        try FileAppend("  shown t=" A_TickCount " hwnd=" hwnd "`n", A_Temp "\sc_items.log", "UTF-8")
+    }
+    return true
+}
+
+ScFreeGdi() {
+    global g_scHdcMem, g_scHbm, g_scOldBmp, g_scFont, g_scOldFont, g_scFontSm, g_scFontMeas
+    if (g_scHdcMem) {
+        if (g_scOldFont)
+            DllCall("SelectObject", "ptr", g_scHdcMem, "ptr", g_scOldFont)
+        if (g_scFont)
+            DllCall("DeleteObject", "ptr", g_scFont)
+        if (g_scFontSm)
+            DllCall("DeleteObject", "ptr", g_scFontSm)
+        if (g_scFontMeas)
+            DllCall("DeleteObject", "ptr", g_scFontMeas)
+        if (g_scOldBmp)
+            DllCall("SelectObject", "ptr", g_scHdcMem, "ptr", g_scOldBmp)
+        if (g_scHbm)
+            DllCall("DeleteObject", "ptr", g_scHbm)
+        DllCall("DeleteDC", "ptr", g_scHdcMem)
+    }
+    g_scHdcMem := 0, g_scHbm := 0, g_scOldBmp := 0, g_scFont := 0, g_scOldFont := 0, g_scFontSm := 0, g_scFontMeas := 0
+}
+
+ScFillRect(bits, w, x1, y1, x2, y2, argb) {
+    rowBytes := w * 4
+    p := bits + y1 * rowBytes + x1 * 4
+    cnt := x2 - x1
+    Loop (y2 - y1) {
+        addr := p
+        Loop cnt {
+            NumPut("uint", argb, addr)
+            addr += 4
+        }
+        p += rowBytes
+    }
+}
+
+ScDrawBadge(bits, w, x1, y1, x2, y2, label, bg := 0xFFD6F04A) {
+    global g_scHdcMem, g_scVh
+    if (x1 < 0)
+        x1 := 0
+    if (y1 < 0)
+        y1 := 0
+    if (x2 > w)
+        x2 := w
+    if (y2 > g_scVh)
+        y2 := g_scVh
+    if (x2 <= x1 || y2 <= y1)
+        return
+    ScFillRect(bits, w, x1, y1, x2, y2, bg)                  ; 底色（黄=元素，蓝=窗口）
+    ScFillRect(bits, w, x1, y1, x2, y1 + 1, 0xFF202020)      ; 上边框
+    ScFillRect(bits, w, x1, y2 - 1, x2, y2, 0xFF202020)      ; 下边框
+    ScFillRect(bits, w, x1, y1, x1 + 1, y2, 0xFF202020)      ; 左边框
+    ScFillRect(bits, w, x2 - 1, y1, x2, y2, 0xFF202020)      ; 右边框
+    rc := Buffer(16, 0)
+    NumPut("int", x1 + 1, rc, 0), NumPut("int", y1 + 1, rc, 4)
+    NumPut("int", x2 - 1, rc, 8), NumPut("int", y2 - 1, rc, 12)
+    DllCall("DrawTextW", "ptr", g_scHdcMem, "wstr", label, "int", -1, "ptr", rc, "uint", 0x1 | 0x4 | 0x20)
+    ; GDI 画字会把 alpha 字节清 0，分层窗口下会看不见 → 整块重设 alpha=255
+    rowBytes := w * 4
+    p := bits + y1 * rowBytes + x1 * 4
+    Loop (y2 - y1) {
+        addr := p
+        Loop (x2 - x1) {
+            NumPut("uchar", 255, addr + 3)
+            addr += 4
+        }
+        p += rowBytes
+    }
 }
 
 ; ============================================================
@@ -1769,6 +5465,9 @@ ReleaseCtrl(*) {
 ; 设置CapsLock状态
 SetCapsLockState("AlwaysOff")
 
+; #d 像素检测常驻助手：脚本启动时就把 python+cv2 预热好，按 #d 时只走请求文件（~40ms）
+ScPxSrvEnsure()
+
 ; ============================================================
 ; 左 Ctrl 双角色：轻敲 = Esc，与其他键组合 = 正常 Ctrl
 ;
@@ -1786,12 +5485,16 @@ SetCapsLockState("AlwaysOff")
 ; 这里刻意【不加 #HotIf】：条件式热键在某些情况下不触发，改成无条件注册、
 ; 在函数内部判断，最可靠。
 ~*LButton::{
-    global g_capsHeld, g_mouseUsed
+    global g_capsHeld, g_mouseUsed, g_scActive
+    if (g_scActive)              ; 字母提示点击显示中点了鼠标 → 收起提示
+        ScClose()
     if (g_capsHeld || GetKeyState("LCtrl", "P"))
         g_mouseUsed := true
 }
 ~*RButton::{
-    global g_capsHeld, g_mouseUsed
+    global g_capsHeld, g_mouseUsed, g_scActive
+    if (g_scActive)
+        ScClose()
     if (g_capsHeld || GetKeyState("LCtrl", "P"))
         g_mouseUsed := true
 }
@@ -1841,7 +5544,7 @@ $~*LCtrl::{
 
 $~*LCtrl Up::{
     global g_mouseUsed, g_injCtrlUpTick, g_ctrlHeld, g_ctrlRepeated, g_injCtrlUpN
-    global g_ctrlPriorKey, g_ctrlDownTick, g_capsHeld, g_injCtrlDownN
+    global g_ctrlPriorKey, g_ctrlDownTick, g_capsHeld, g_injCtrlDownN, g_scActive
     ; SendArrowKey 注入的 Ctrl up：连 g_ctrlHeld 都不能清！
     ; 清了之后，紧接着注入的那个 Ctrl down 会被当成「一次全新的按下」，
     ; 把 g_ctrlRepeated 重置成 false —— 物理松开 Ctrl 时就误判成轻敲、补发 Esc。
@@ -1873,7 +5576,13 @@ $~*LCtrl Up::{
     if (!g_ctrlRepeated && !g_mouseUsed
         && (A_TickCount - g_ctrlDownTick <= 500)
         && (A_PriorKey = g_ctrlPriorKey || A_PriorKey = "LControl")) {
-        Send "{LCtrl up}{Esc}"
+        if (g_scActive) {
+            ; 字母提示层（Shortcat）显示中：Ctrl 轻敲 = Esc，直接收起（连高亮中的右键菜单一起关掉）。
+            ; 不依赖 Send "{Esc}"：在 $~*LCtrl Up 热键线程里注入的 Esc 实测收不到自己的 InputHook（2026-12-30）。
+            ScClose(true)
+        } else {
+            Send "{LCtrl up}{Esc}"
+        }
     }
 }
 
@@ -2066,7 +5775,15 @@ FindTrayMenuWindow() {
 ; ============================================================
 ; 智能关闭窗口热键
 ; ============================================================
-$^w::SmartClose()
+$^w:: {
+    global g_lwinStartOpen, g_lwinHeld
+    ; 开始菜单开着、左Win 被吞掉期间：Ctrl+W 顶替 #^w（$^w 已占用不能另挂 ^w）
+    if (g_lwinStartOpen && g_lwinHeld) {
+        WinCombo("^w")
+        return
+    }
+    SmartClose()
+}
 
 ; ============================================================
 ; 应用程序快速切换函数
@@ -2708,7 +6425,12 @@ tide() {
     dir := "Z:\"
     script := dir . "\tide.py"
     SetWorkingDir(dir)
-    Run(A_ComSpec " /k python " Chr(34) script Chr(34) " && exit")
+    ; ★ 必须写死装了 pywin32/exp10it 的 C:\Python314\python.exe：PATH 里的 python 是 WorkBuddy 自带的 3.13，
+    ;   没有 win32gui → tide.py 第 7 行 import 就报错退出，cmd 停在 traceback，看起来就像「没运行」。
+    ;   ★ 且 python 路径不能加引号：cmd /k 的命令串以引号开头时会把首尾引号剥掉 → 命令解析失败
+    ;   （要用带引号的路径得写成 cmd /k ""C:\...\python.exe" "script" && exit"）；这里路径无空格，直接不引。
+    cmd := A_ComSpec " /k C:\Python314\python.exe " Chr(34) script Chr(34) " && exit"
+    Run(cmd)
 }
 
 switchToZNZ() {
@@ -2764,6 +6486,13 @@ switchToShortDrama() {
 
 switchToThunder() {
     SwitchOrRunApp("Thunder.exe", "D:\Program Files\Thunder Network\Thunder\Program\Thunder.exe")
+}
+
+; Win+E：打开资源管理器。
+; 左Win 被吞掉期间（开始菜单开着 / #d 字母提示层显示中）物理 Win 没发给系统，原生 Win+E 不会触发，
+; 由临时裸键 e → WinCombo("e") → 这里补上（正常状态下 Win+E 仍走系统原生，不经过这里）。
+openExplorer() {
+    Run("explorer.exe")
 }
 
 switchToTL50() {
@@ -3645,6 +7374,9 @@ CarefullySetTopMost(hwnd, title, retry := 0) {
 
     if (title = "短线精灵")
         return false
+    ; 本脚本自绘的托盘菜单窗口：保持它原来的 z 序（覆盖层在它上面画字母，别把它重新置顶盖住覆盖层）
+    if (title = "WmTrayMenu")
+        return false
 
     procName := "", winClass := ""
     try {
@@ -3654,8 +7386,11 @@ CarefullySetTopMost(hwnd, title, retry := 0) {
     ; ★ 桌面/任务栏窗口一律不置顶（2026-12-22 10:47 日志抓到）：
     ;   Win+D 显示桌面时 WorkerW 会触发 SHOW 事件，被放行置顶后，再按 Win+D 恢复窗口时
     ;   系统会把恢复的窗口（同花顺主窗口、短线精灵等）也设成 topmost 来压过置顶的桌面。
-    if (winClass = "WorkerW" || winClass = "Progman" || winClass = "Shell_TrayWnd") {
-        TM_Record("CarefullySetTopMost 跳过桌面窗口 [" winClass "] " procName)
+    ; 系统菜单 #32768（尤其托盘图标右键菜单）本就在正确的系统 Z band，
+    ; 强行 WinSetAlwaysOnTop 会在它弹出时卡住 WinEvent 回调所在的主线程
+    if (winClass = "WorkerW" || winClass = "Progman" || winClass = "Shell_TrayWnd"
+        || winClass = "#32768" || winClass = "SysShadow") {
+        TM_Record("CarefullySetTopMost 跳过桌面/系统菜单/阴影窗口 [" winClass "] " procName)
         return false
     }
 
@@ -3940,6 +7675,7 @@ EventMessageHandler(wParam, lParam, msg, hwnd) {
         } else {
             CarefullySetTopMost(hwndTarget, title)
         }
+        ScExplorerAutoHlSchedule(hwndTarget)
 
         if (history.Length >= 20)
             history.RemoveAt(1)
@@ -3984,6 +7720,7 @@ EventMessageHandler(wParam, lParam, msg, hwnd) {
             WinActivate("ahk_id " hwndTarget)
         }
         CarefullySetTopMost(hwndTarget, title)
+        ScExplorerAutoHlSchedule(hwndTarget)
 
         ; 迅雷下载完成检测
         if (title=="提示框" && procName=="Thunder.exe") {
@@ -4100,6 +7837,278 @@ BTGuardTick() {
 
 
 
+; ============================================================
+; 自绘托盘图标 + 右键菜单（2027-01-01，单脚本方案，不新增任何 AHK 文件）
+;
+; 为什么不用 AHK 默认托盘菜单：
+;   脚本自己托盘图标的右键菜单是在本脚本主线程里「模态」弹出的（TrackPopupMenu），
+;   菜单开着期间本脚本所有定时器 / InputHook / 热键派发全部停摆 → Sc 字母高亮引擎
+;   根本没机会画标签。其它程序的托盘菜单由别的进程弹出，所以能正常高亮。
+;
+; 做法：
+;   1) A_IconHidden 隐藏 AHK 自带的托盘图标；用 Shell_NotifyIconW 自己注册一个托盘
+;      图标，回调消息发到脚本主窗口（OnMessage 接收，不阻塞主线程）；
+;   2) 左键 / 右键（含 Sc 模拟的右键）图标 → 弹出自绘 Gui 菜单（非模态，脚本照常运转，
+;      和系统右键菜单一样：Esc / 点别处 / 选中一项都会收起）；
+;   3) 菜单窗口作为普通弹出菜单交给 Sc 引擎高亮：ScStartOneWindow 对 g_wmMenuHwnd 直接
+;      按行几何构造 ScItem（gm = 命令名），不走 UIA（同进程对自己的 Gui 调 UIA 有卡死
+;      风险）；输入字母 → ScInvokeElem 命中 gm → WmMenuPick 执行命令；
+;      菜单弹出后由 WmMenuAutoHl 调 ScAutoHighlight 自动出字母（和系统菜单一致）。
+; ============================================================
+
+WmTrayInit() {
+    global g_wmTrayMsg, g_wmTrayIcon, g_wmMenuOpenAt, g_wmMenuGui, g_wmMenuHwnd, g_wmMenuRows
+    g_wmMenuOpenAt := 0
+    g_wmMenuGui := ""
+    g_wmMenuHwnd := 0
+    g_wmMenuRows := []
+    ; 隐藏 AHK 自带的托盘图标（它的右键菜单是模态的，弹出时本脚本停摆，字母高亮没法画）
+    A_IconHidden := true
+    g_wmTrayMsg := DllCall("RegisterWindowMessageW", "wstr", "WindowManagerTrayIconCallback", "uint")
+    OnMessage(g_wmTrayMsg, WmTrayMsgHandler)
+    OnMessage(0x0006, WmMenuActivateMsg)                 ; WM_ACTIVATE：菜单失焦自动收起
+    OnMessage(DllCall("RegisterWindowMessageW", "wstr", "TaskbarCreated", "uint"), WmTrayTaskbarCreated)
+    ; 图标用 AutoHotkey 自己的图标（和原来 AHK 托盘图标一致）
+    g_wmTrayIcon := DllCall("shell32\ExtractIconW", "ptr", 0, "wstr", A_AhkPath, "int", 0, "ptr")
+    if (g_wmTrayIcon = 0 || g_wmTrayIcon = 1)
+        g_wmTrayIcon := DllCall("LoadIconW", "ptr", 0, "ptr", 32512, "ptr")   ; IDI_APPLICATION 兜底
+    WmTrayAdd()
+}
+
+; NOTIFYICONDATAW（x64，976 字节）：cbSize@0 hWnd@8 uID@16 uFlags@20 uCallbackMessage@24 hIcon@32 szTip@40
+WmTrayAdd() {
+    global g_wmTrayAdded, g_wmTrayMsg, g_wmTrayIcon
+    nid := Buffer(976, 0)
+    NumPut("uint", 976, nid, 0)                ; cbSize
+    NumPut("ptr", A_ScriptHwnd, nid, 8)        ; hWnd：回调消息发到脚本主窗口
+    NumPut("uint", 1, nid, 16)                 ; uID
+    NumPut("uint", 7, nid, 20)                 ; uFlags = NIF_MESSAGE(1) | NIF_ICON(2) | NIF_TIP(4)
+    NumPut("uint", g_wmTrayMsg, nid, 24)       ; uCallbackMessage
+    NumPut("ptr", g_wmTrayIcon, nid, 32)       ; hIcon
+    StrPut("WindowManager.ahk", nid.Ptr + 40, 128, "UTF-16")   ; szTip（Sc 标签/测试按这个名字找图标）
+    ok := DllCall("shell32\Shell_NotifyIconW", "uint", 0, "ptr", nid, "int")      ; NIM_ADD
+    if !ok
+        ok := DllCall("shell32\Shell_NotifyIconW", "uint", 1, "ptr", nid, "int")  ; NIM_MODIFY（已存在）
+    g_wmTrayAdded := ok ? 1 : 0
+    return ok
+}
+
+WmTrayRemove() {
+    global g_wmTrayAdded
+    if !g_wmTrayAdded
+        return
+    nid := Buffer(976, 0)
+    NumPut("uint", 976, nid, 0)
+    NumPut("ptr", A_ScriptHwnd, nid, 8)
+    NumPut("uint", 1, nid, 16)
+    DllCall("shell32\Shell_NotifyIconW", "uint", 2, "ptr", nid, "int")            ; NIM_DELETE
+    g_wmTrayAdded := 0
+}
+
+; 资源管理器（任务栏）重启后 TaskbarCreated 广播 → 重新注册托盘图标
+WmTrayTaskbarCreated(wParam, lParam, msg, hwnd) {
+    global g_wmTrayAdded
+    g_wmTrayAdded := 0
+    WmTrayAdd()
+}
+
+; 托盘图标回调：lParam 是鼠标消息
+WmTrayMsgHandler(wParam, lParam, msg, hwnd) {
+    global g_wmMenuOpenAt
+    ; 左键抬起 / 左键双击 / 右键抬起 / 键盘菜单键(WM_CONTEXTMENU)
+    if (lParam = 0x0202 || lParam = 0x0203 || lParam = 0x0205 || lParam = 0x007B) {
+        if (A_TickCount - g_wmMenuOpenAt < 300)    ; 一次点击常连发两条（RBUTTONUP + CONTEXTMENU）
+            return
+        WmMenuOpen()
+    }
+}
+
+; 自己托盘图标的屏幕矩形（Shell_NotifyIconGetRect）；不在通知区域/不可见时返回 0
+WmTrayIconRect() {
+    global g_wmTrayAdded
+    if !g_wmTrayAdded
+        return 0
+    ; NOTIFYICONIDENTIFIER（x64，40 字节）：cbSize@0 hWnd@8 uID@16 guidItem@20
+    nid := Buffer(40, 0)
+    NumPut("uint", 40, nid, 0)
+    NumPut("ptr", A_ScriptHwnd, nid, 8)
+    NumPut("uint", 1, nid, 16)
+    rc := Buffer(16, 0)
+    hr := DllCall("shell32\Shell_NotifyIconGetRect", "ptr", nid, "ptr", rc, "int")
+    if (hr != 0)
+        return 0
+    return [NumGet(rc, 0, "int"), NumGet(rc, 4, "int"), NumGet(rc, 8, "int"), NumGet(rc, 12, "int")]
+}
+
+; 弹出菜单（左键/右键托盘图标都走这里）
+WmMenuOpen() {
+    global g_wmMenuGui, g_wmMenuHwnd, g_wmMenuRows, g_wmMenuOpenAt
+    g_wmMenuOpenAt := A_TickCount
+    if (g_wmMenuGui) {                     ; 已经开着 → 置前即可
+        try WinActivate("ahk_id " g_wmMenuHwnd)
+        return
+    }
+    g := Gui("+AlwaysOnTop -Caption +Border", "WmTrayMenu")
+    g_wmMenuGui := g
+    g_wmMenuHwnd := g.Hwnd
+    g.BackColor := "FFFFFF"
+    g.SetFont("s9", "Segoe UI")
+    rows := []
+    ; 项用 Text 控件画（白底、左对齐、无边框，像系统菜单；不像 Button 那样会被 Enter/空格 触发，
+    ; 也不加 & 加速键，避免和 Sc 的字母输入打架）；点击事件照样触发 Click
+    items := [["open", "Open"], ["help", "Help"], ["-", ""], ["spy", "Window Spy"]
+        , ["reload", "Reload Script"], ["edit", "Edit Script"], ["-", ""]
+        , ["suspend", (A_IsSuspended ? "✓ Suspend Hotkeys" : "Suspend Hotkeys")], ["exit", "Exit"]]
+    y := 4
+    for sp in items {
+        cmd := sp[1], text := sp[2]
+        if (cmd = "-") {
+            g.Add("Text", "x0 y" y " w240 h1 BackgroundGray", "")
+            y += 9
+        } else {
+            ; +0x200 = SS_CENTERIMAGE（文字垂直居中），+0x100 = SS_NOTIFY（可点、触发 Click 事件）
+            ctrl := g.Add("Text", "x14 y" y " w226 h28 +0x200 +0x100", text)
+            ctrl.OnEvent("Click", WmMenuClick.Bind(cmd))
+            rows.Push({cmd: cmd, ctrl: ctrl, sx: 0, sy: 0, sw: 0, sh: 0})
+            y += 28
+        }
+    }
+    mh := y + 4
+    g.OnEvent("Escape", WmMenuCancel)
+    g.OnEvent("Close", WmMenuCancel)
+    ; 位置：像系统托盘菜单一样贴着光标弹出（右下角托盘区 → 往左上方展开）
+    pt := Buffer(8, 0)
+    DllCall("GetCursorPos", "ptr", pt)
+    cx := NumGet(pt, 0, "int"), cy := NumGet(pt, 4, "int")
+    vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+    mx := cx - 240 - 6
+    if (mx < vx + 4)
+        mx := cx + 6
+    if (mx + 240 > vx + vw - 4)
+        mx := vx + vw - 240 - 4
+    my := cy - mh + 10
+    if (my < vy + 4)
+        my := vy + 4
+    if (my + mh > vy + vh - 4)
+        my := vy + vh - mh - 4
+    g.Show("x" mx " y" my " w240 h" mh)
+    ; 记录每行在屏幕上的矩形（Sc 高亮用）：控件坐标相对 Gui 客户区，加上客户区屏幕原点
+    gx := 0, gy := 0, gw := 0, gh := 0
+    try WinGetClientPos(&gx, &gy, &gw, &gh, "ahk_id " g_wmMenuHwnd)
+    for r in rows {
+        px := 0, py := 0, pw := 0, ph := 0
+        try r.ctrl.GetPos(&px, &py, &pw, &ph)
+        r.sx := gx + px, r.sy := gy + py, r.sw := pw, r.sh := ph
+    }
+    g_wmMenuRows := rows
+    g_wmMenuOpenAt := A_TickCount
+    ; 自动字母高亮（和系统菜单一样：弹出来就标）
+    SetTimer(WmMenuAutoHl, -160)
+}
+
+; 菜单弹出后自动字母高亮（ScAutoHighlight 自带去重：ScPick 路径的 ScRehighlightTick 同时发现也不会重复触发）
+WmMenuAutoHl() {
+    global g_wmMenuHwnd
+    if (!g_wmMenuHwnd || !DllCall("IsWindowVisible", "ptr", g_wmMenuHwnd, "int"))
+        return
+    ScAutoHighlight(g_wmMenuHwnd)
+}
+
+; 菜单项点击（鼠标点）→ 同 Sc 输入字母选中
+WmMenuClick(cmd, params*) {
+    WmMenuPick(cmd)
+}
+
+; Esc / 关闭（菜单自己按 Esc，或 Alt+F4）
+WmMenuCancel(params*) {
+    global g_scActive, g_scTarget, g_scMenuHwnd, g_wmMenuHwnd
+    if (g_wmMenuHwnd && g_scActive && (g_scTarget = g_wmMenuHwnd || g_scMenuHwnd = g_wmMenuHwnd))
+        ScClose()                          ; ScClose 里会调 WmMenuClose 把菜单也收掉
+    else
+        WmMenuClose()
+}
+
+; WM_ACTIVATE：菜单失焦（点了别处）→ 收起菜单（连带收起正标着它的覆盖层）
+WmMenuActivateMsg(wParam, lParam, msg, hwnd) {
+    global g_wmMenuHwnd, g_wmMenuOpenAt
+    if (!g_wmMenuHwnd || hwnd != g_wmMenuHwnd)
+        return
+    if ((wParam & 0xFFFF) = 0 && A_TickCount - g_wmMenuOpenAt >= 300)
+        WmMenuCancel()
+}
+
+; 选中一项：先收覆盖层/菜单，再延后执行命令（不在 ScPick / Gui 事件回调里直接 Reload/ExitApp）
+WmMenuPick(cmd) {
+    global g_scActive, g_scTarget, g_scMenuHwnd, g_wmMenuHwnd
+    if (g_wmMenuHwnd && g_scActive && (g_scTarget = g_wmMenuHwnd || g_scMenuHwnd = g_wmMenuHwnd))
+        ScClose()
+    else
+        WmMenuClose()
+    SetTimer(WmMenuDo.Bind(cmd), -60)
+}
+
+WmMenuClose() {
+    global g_wmMenuGui, g_wmMenuHwnd, g_wmMenuRows
+    g_wmMenuHwnd := 0
+    g_wmMenuRows := []
+    if (g_wmMenuGui) {
+        g := g_wmMenuGui
+        g_wmMenuGui := ""
+        try g.Hide()
+        SetTimer(WmMenuDestroy.Bind(g), -80)   ; 延后销毁：避免在菜单自己的事件回调里销毁自身
+    }
+}
+
+WmMenuDestroy(g) {
+    try g.Destroy()
+}
+
+WmMenuDo(cmd) {
+    ahkDir := ""
+    SplitPath(A_AhkPath, , &ahkDir)
+    ahkRoot := RegExReplace(ahkDir, "\\[^\\]+$")      ; 解释器目录的上一级（AutoHotkey 安装根目录）
+    switch cmd {
+        case "open":
+            try WinShow("ahk_id " A_ScriptHwnd)
+            try WinActivate("ahk_id " A_ScriptHwnd)
+        case "help":
+            chm := ahkDir "\AutoHotkey.chm"
+            if FileExist(chm)
+                Run('"' chm '"')
+            else
+                Run("https://www.autohotkey.com/docs/v2/")
+        case "spy":
+            ; 真正的 Window Spy 脚本在安装根目录的 UX 子目录里（根目录的 WindowSpy.ahk 只是个启动器）
+            spy := ahkRoot "\UX\WindowSpy.ahk"
+            if !FileExist(spy)
+                spy := ahkRoot "\WindowSpy.ahk"
+            if FileExist(spy)
+                Run('"' A_AhkPath '" "' spy '"')
+        case "reload":
+            Reload()
+        case "edit":
+            Run('notepad.exe "' A_ScriptFullPath '"')
+        case "suspend":
+            Suspend(-1)
+        case "exit":
+            ExitApp()
+    }
+}
+
+; 自绘菜单的 ScItem 列表（顺序 = 菜单从上到下；gm = 命令名）
+WmMenuItems() {
+    global g_wmMenuRows
+    out := []
+    for r in g_wmMenuRows {
+        if (r.sw <= 0 || r.sh <= 0)
+            continue
+        out.Push({elem: 0, ct: 0, l: r.sx, t: r.sy, r: r.sx + r.sw, b: r.sy + r.sh
+            , cx: r.sx + r.sw // 2, cy: r.sy + r.sh // 2, label: "", nm: "", win: 0
+            , tb: 0, thumb: 0, px: 0, mc: 0, gm: r.cmd})
+    }
+    return out
+}
+
 GuiClose(*) {
     ExitApp
 }
@@ -4110,5 +8119,6 @@ ExitFunc(*) {
         UnhookWinEvent(hookShow)
     if (WinEventProcCallback)
         CallbackFree(WinEventProcCallback)
+    WmTrayRemove()
     BTSessionCleanup()
 }
